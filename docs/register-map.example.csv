@@ -1,0 +1,8 @@
+address;type;readonly;max_limit;fault_mode;fault_value;opc_item;description
+0;BOOL;0;1;above_max;2;Channel1.Tag1;Digital input
+1;16-bit;0;1000;above_max;1001;Channel1.Tag2;Analog 16-bit
+2;16-bit;1;65535;hold_last;0;Channel1.Tag3;Read-only status
+3;32-bit;0;100000;above_max;100001;Channel1.Tag4;Counter 32-bit
+5;32-bit;0;100000;above_max;100001;Channel1.Tag5;Second 32-bit register pair
+7;FLOAT;0;100.0;above_max;101.0;Channel1.Tag6;Temperature float
+9;FLOAT;1;200.0;hold_last;0;Channel1.Tag7;Read-only float
