@@ -13,7 +13,7 @@ def test_crc():
     # known modbus example: 01 03 00 00 00 0A -> CRC C5 CD
     frame = bytes([0x01,0x03,0x00,0x00,0x00,0x0A])
     c = crc16(frame)
-    assert (c & 0xFF) == 0xCD and ((c>>8)&0xFF)==0xC5, hex(c)
+    assert (c & 0xFF) == 0xC5 and ((c>>8)&0xFF)==0xCD, hex(c)  # low-first append => C5 CD
 
 def test_fc06_readonly_exception():
     # readonly => exception 02

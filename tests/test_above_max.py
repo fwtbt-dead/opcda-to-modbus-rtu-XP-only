@@ -6,7 +6,7 @@ def clamp_above_max(typ, max_limit):
         v = min(v, 65535.0)
     elif typ == '32-bit':
         v = min(v, 4294967295.0)
-    if v <= max_limit:
+    if v < max_limit:
         v = max_limit + 1.0
     return v
 
