@@ -1,51 +1,29 @@
 #include <windows.h>
 #include <stdio.h>
+#include <string.h>
 #include "config.h"
 #include "service.h"
-
-static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
-    switch (msg) {
-        case WM_CLOSE:
-            DestroyWindow(hwnd);
-            return 0;
-        case WM_DESTROY:
-            PostQuitMessage(0);
-            return 0;
-        case WM_PAINT: {
-            PAINTSTRUCT ps;
-            HDC hdc = BeginPaint(hwnd, &ps);
-            RECT rc;
-            GetClientRect(hwnd, &rc);
-            HBRUSH br = CreateSolidBrush(RGB(240, 240, 240));
-            FillRect(hdc, &rc, br);
-            DeleteObject(br);
-            SetBkMode(hdc, TRANSPARENT);
-            DrawTextA(hdc, "opcda-to-modbus-rtu-XP-only", -1, &rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-            EndPaint(hwnd, &ps);
-            return 0;
-        }
-    }
-    return DefWindowProcA(hwnd, msg, wParam, lParam);
-}
+#include "gui.h"
 
 int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR lpCmdLine, int nCmdShow) {
-    // Try SCM dispatcher FIRST, before any arg parsing
-    {
-        SERVICE_TABLE_ENTRYA table[] = {
-            { "OpcdaModbusService", (LPSERVICE_MAIN_FUNCTIONA)ServiceMain },
-            { NULL, NULL }
-        };
-        if (StartServiceCtrlDispatcherA(table)) {
-            return 0;
-        }
-        // If not started by SCM (error 1063), fall through to command-line/GUI mode
-    }
-
     static char args[32][256];
     int argc = 0;
     char* p = GetCommandLineA();
-    if (*p == '"') { p++; while (*p && *p != '"') p++; if (*p) p++; }
-    else { while (*p && *p != ' ') p++; }
+
+    // Store the executable path as argv[0]
+    {
+        int i = 0;
+        if (*p == '"') {
+            p++;
+            while (*p && *p != '"' && i < 255) args[argc][i++] = *p++;
+            if (*p == '"') p++;
+        } else {
+            while (*p && *p != ' ' && i < 255) args[argc][i++] = *p++;
+        }
+        args[argc][i] = '\0';
+        argc++;
+    }
+
     while (*p && argc < 32) {
         while (*p == ' ') p++;
         if (!*p) break;
@@ -65,6 +43,7 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR lpCmdLine, int nCmdShow) {
 
     bool serviceMode = false, installService = false, uninstallService = false;
     bool startService = false, stopService = false, statusService = false;
+    bool noDialog = false;
     for (int i = 0; i < argc; ++i) {
         if (strcmp(args[i], "--service") == 0) serviceMode = true;
         else if (strcmp(args[i], "OpcdaModbusService") == 0) serviceMode = true;
@@ -73,68 +52,40 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR lpCmdLine, int nCmdShow) {
         else if (strcmp(args[i], "--start-service") == 0) startService = true;
         else if (strcmp(args[i], "--stop-service") == 0) stopService = true;
         else if (strcmp(args[i], "--status-service") == 0) statusService = true;
+        else if (strcmp(args[i], "--no-dialog") == 0) noDialog = true;
     }
+    SetNoDialog(noDialog);
 
-    std::string configPath = GetConfigPath(argc, NULL);
+    char* argvPtrs[32];
+    for (int i = 0; i < argc; ++i) argvPtrs[i] = args[i];
+    std::string configPath = GetConfigPath(argc, argvPtrs);
 
-    if (installService) { InstallService(configPath); return 0; }
-    if (uninstallService) { UninstallService(); return 0; }
-    if (startService) { StartServiceCmd(); return 0; }
-    if (stopService) { StopServiceCmd(); return 0; }
-    if (statusService) { StatusService(); return 0; }
+    if (installService) return InstallService(configPath) ? 0 : 1;
+    if (uninstallService) return UninstallService() ? 0 : 1;
+    if (startService) return StartServiceCmd() ? 0 : 1;
+    if (stopService) return StopServiceCmd() ? 0 : 1;
+    if (statusService) return StatusService() ? 0 : 1;
 
-    // Always try SCM dispatcher first
-    {
-        FILE* f = fopen("C:\\scm_debug.log", "w");
-        SERVICE_TABLE_ENTRYA table[] = {
-            { "OpcdaModbusService", (LPSERVICE_MAIN_FUNCTIONA)ServiceMain },
-            { NULL, NULL }
-        };
-        BOOL r = StartServiceCtrlDispatcherA(table);
-        DWORD err = GetLastError();
-        if (f) { fprintf(f, "StartServiceCtrlDispatcher returned %d, err=%lu\n", r, err); fflush(f); fclose(f); }
-        if (r) return 0;
-    }
+    // SCM dispatcher: when the Service Control Manager starts the service, this
+    // blocks and ServiceMain runs. When started manually (or from the GUI), it
+    // returns FALSE with error 1063 and we continue to the GUI.
+    SERVICE_TABLE_ENTRYA table[] = {
+        { "OpcdaModbusService", (LPSERVICE_MAIN_FUNCTIONA)ServiceMain },
+        { NULL, NULL }
+    };
+    if (StartServiceCtrlDispatcherA(table)) return 0;
 
-    // GUI mode - create default config if missing
-    {
-        std::string cfgPath = GetConfigPath(argc, NULL);
-        CreateDefaultConfig(cfgPath);
-        FILE* cfgLog = fopen("C:\\config_create.log", "w");
-        if (cfgLog) { fprintf(cfgLog, "Default config created at %s\n", cfgPath.c_str()); fclose(cfgLog); }
-    }
-
-    // GUI mode
-    WNDCLASSA wc;
-    memset(&wc, 0, sizeof(wc));
-    wc.style = CS_HREDRAW | CS_VREDRAW;
-    wc.lpfnWndProc = WndProc;
-    wc.hInstance = hInst;
-    wc.hbrBackground = (HBRUSH)(COLOR_WINDOW + 1);
-    wc.lpszClassName = "OpcModbusXP";
-    wc.hCursor = LoadCursorA(NULL, IDC_ARROW);
-
-    if (!RegisterClassA(&wc)) {
-        MessageBoxA(NULL, "RegisterClassA failed", "Error", MB_OK);
+    if (serviceMode) {
+        MessageBoxA(NULL,
+            "The service was not started by the Service Control Manager.\n"
+            "Use --install-service, --start-service or the GUI instead.",
+            "opcda-to-modbus-rtu-XP-only", MB_OK | MB_ICONERROR);
         return 1;
     }
 
-    HWND hwnd = CreateWindowA("OpcModbusXP", "opcda-to-modbus-rtu-XP-only",
-        WS_OVERLAPPEDWINDOW, CW_USEDEFAULT, CW_USEDEFAULT, 640, 480,
-        NULL, NULL, hInst, NULL);
+    // GUI mode: make sure a default INI exists next to the executable
+    CreateDefaultConfig(configPath);
 
-    if (!hwnd) {
-        MessageBoxA(NULL, "CreateWindowA failed", "Error", MB_OK);
-        return 1;
-    }
-
-    ShowWindow(hwnd, nCmdShow);
-    UpdateWindow(hwnd);
-
-    MSG msg;
-    while (GetMessage(&msg, NULL, 0, 0)) {
-        TranslateMessage(&msg);
-        DispatchMessage(&msg);
-    }
-    return (int)msg.wParam;
+    GuiInit(hInst, configPath);
+    return GuiCreateAndRun(hInst, nCmdShow);
 }

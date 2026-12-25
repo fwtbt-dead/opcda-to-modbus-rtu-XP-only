@@ -1,11 +1,928 @@
 #include <windows.h>
+#include <commctrl.h>
+#include <commdlg.h>
+#include <objbase.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string>
+#include <vector>
+#include "config.h"
+#include "service.h"
+#include "gui.h"
 #include "register_map.h"
 
-// Minimal GUI helpers (placeholder)
-void GuiInit(HINSTANCE hInst) {
-    (void)hInst;
+enum {
+    IDC_OPC_PROGID_EDIT = 1001,
+    IDC_LIST_SERVERS_BTN,
+    IDC_COM_PORT_COMBO,
+    IDC_BAUD_EDIT,
+    IDC_DATABITS_EDIT,
+    IDC_STOPBITS_EDIT,
+    IDC_PARITY_COMBO,
+    IDC_SLAVEID_EDIT,
+    IDC_POLL_EDIT,
+    IDC_TEST_CONN_BTN,
+    IDC_TAG_LISTVIEW,
+    IDC_TAG_ADD_BTN,
+    IDC_TAG_REMOVE_BTN,
+    IDC_TAG_LOAD_CSV_BTN,
+    IDC_SAVE_CONFIG_BTN,
+    IDC_INSTALL_SVC_BTN,
+    IDC_START_SVC_BTN,
+    IDC_STOP_SVC_BTN,
+    IDC_STATUS_SVC_BTN,
+    IDC_UNINSTALL_SVC_BTN,
+    IDC_LOG_STATIC,
+    IDC_COUNTER_STATIC
+};
+
+static HWND g_hwnd = NULL;
+static HINSTANCE g_hInst = NULL;
+static std::string g_cfgPath;
+static AppConfig g_cfg;
+
+static HWND g_hOpcEdit = NULL, g_hListBtn = NULL;
+static HWND g_hComCombo = NULL, g_hBaudEdit = NULL, g_hDataEdit = NULL;
+static HWND g_hStopEdit = NULL, g_hParityCombo = NULL, g_hSlaveEdit = NULL, g_hPollEdit = NULL;
+static HWND g_hTestBtn = NULL, g_hTagList = NULL, g_hTagAdd = NULL, g_hTagRemove = NULL;
+static HWND g_hTagLoad = NULL, g_hSaveCfg = NULL, g_hInstall = NULL, g_hStart = NULL;
+static HWND g_hStop = NULL, g_hStatus = NULL, g_hUninstall = NULL;
+static HWND g_hLog = NULL, g_hCounter = NULL;
+
+static void CollectConfigFromControls(AppConfig& cfg);
+
+static std::string Itos(int n) {
+    char buf[32];
+    sprintf(buf, "%d", n);
+    return buf;
 }
 
-void GuiUpdateCounters(unsigned long crc, unsigned long to, unsigned long faults, unsigned long fc06) {
-    (void)crc;(void)to;(void)faults;(void)fc06;
+static std::string Dtos(double v) {
+    char buf[64];
+    sprintf(buf, "%g", v);
+    return buf;
+}
+
+static std::string ResolveLogPath(const std::string& logFile) {
+    if (logFile.empty()) return GetExeDir() + "\\opcda_modbus.log";
+    if (logFile.size() >= 2 && logFile[1] == ':') return logFile;
+    if (logFile.size() >= 2 && logFile[0] == '\\' && logFile[1] == '\\') return logFile;
+    return GetExeDir() + "\\" + logFile;
+}
+
+static void AppendLog(const std::string& msg) {
+    SYSTEMTIME st;
+    GetLocalTime(&st);
+    char ts[32];
+    sprintf(ts, "%04u-%02u-%02u %02u:%02u:%02u",
+            st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond);
+    std::string line = std::string("[") + ts + "] " + msg;
+
+    if (g_hLog) {
+        int len = GetWindowTextLengthA(g_hLog);
+        std::string cur;
+        cur.resize(len + 1);
+        GetWindowTextA(g_hLog, &cur[0], len + 1);
+        cur.resize(len);
+        if (cur.size() > 300000) cur = cur.substr(cur.size() - 200000);
+        std::string combined = cur;
+        combined += "\n";
+        combined += line;
+        SetWindowTextA(g_hLog, combined.c_str());
+        int newLen = GetWindowTextLengthA(g_hLog);
+        SendMessageA(g_hLog, EM_SETSEL, newLen, newLen);
+        SendMessageA(g_hLog, EM_SCROLLCARET, 0, 0);
+    }
+
+    FILE* f = fopen(ResolveLogPath(g_cfg.log_file).c_str(), "a");
+    if (f) {
+        fprintf(f, "%s\n", line.c_str());
+        fclose(f);
+    }
+}
+
+static void UpdateCounter(const AppConfig& cfg) {
+    if (!g_hCounter) return;
+    char buf[512];
+    sprintf(buf, "Port: %s | Baud: %d | Data: %d | Stop: %d | Parity: %c | Slave: %d | Poll: %d ms",
+            cfg.com_port.c_str(), cfg.baud_rate, cfg.data_bits, cfg.stop_bits, cfg.parity,
+            cfg.slave_id, cfg.poll_interval_ms);
+    SetWindowTextA(g_hCounter, buf);
+}
+
+static std::vector<std::string> EnumerateComPorts() {
+    std::vector<std::string> ports;
+    HKEY key;
+    if (RegOpenKeyExA(HKEY_LOCAL_MACHINE, "HARDWARE\\DEVICEMAP\\SERIALCOMM", 0, KEY_READ, &key) == ERROR_SUCCESS) {
+        DWORD size = 0, type = 0;
+        RegQueryValueExA(key, NULL, NULL, &type, NULL, &size);
+        if (size > 0) {
+            char* data = new char[size];
+            if (RegQueryValueExA(key, NULL, NULL, &type, (LPBYTE)data, &size) == ERROR_SUCCESS) {
+                char* p = data;
+                while (p < data + size) {
+                    char* nl = strchr(p, '\0');
+                    if (!nl) break;
+                    std::string port(p);
+                    if (port.find("COM") == 0) ports.push_back(port);
+                    p = nl + 1;
+                }
+            }
+            delete[] data;
+        }
+        RegCloseKey(key);
+    }
+    return ports;
+}
+
+static std::vector<std::string> EnumerateOpcServers() {
+    std::vector<std::string> servers;
+    const char* known[] = {
+        "OPCSDA.1", "OPCSDA.2", "DA1.1", "DA1.2", "DA2.0", "DA2.1", "DA2.51", "DA3.0", NULL
+    };
+    for (int i = 0; known[i]; ++i) {
+        HKEY sub;
+        if (RegOpenKeyExA(HKEY_CLASSES_ROOT, known[i], 0, KEY_READ, &sub) == ERROR_SUCCESS) {
+            servers.push_back(known[i]);
+            RegCloseKey(sub);
+        }
+    }
+    return servers;
+}
+
+static void PopulateOpcServers() {
+    std::vector<std::string> servers = EnumerateOpcServers();
+    if (!servers.empty() && g_hOpcEdit) {
+        SetWindowTextA(g_hOpcEdit, servers[0].c_str());
+        AppendLog("OPC server list: " + Itos((int)servers.size()) + " ProgID(s) found.");
+    } else {
+        AppendLog("No known OPC DA ProgIDs found. Enter the ProgID manually.");
+    }
+}
+
+static void PopulateComPorts() {
+    if (!g_hComCombo) return;
+    SendMessageA(g_hComCombo, CB_RESETCONTENT, 0, 0);
+    std::vector<std::string> ports = EnumerateComPorts();
+    for (size_t i = 0; i < ports.size(); ++i)
+        SendMessageA(g_hComCombo, CB_ADDSTRING, 0, (LPARAM)ports[i].c_str());
+    if (ports.empty())
+        SendMessageA(g_hComCombo, CB_ADDSTRING, 0, (LPARAM)"COM1");
+}
+
+static bool AddTagRow(const TagMapping& t) {
+    if (!g_hTagList) return false;
+    int idx = (int)SendMessageA(g_hTagList, LVM_GETITEMCOUNT, 0, 0);
+    LVITEM item;
+    memset(&item, 0, sizeof(item));
+    item.mask = LVIF_TEXT;
+    item.iItem = idx;
+    item.iSubItem = 0;
+    char buf[256];
+    sprintf(buf, "%d", t.address);
+    item.pszText = buf;
+    SendMessageA(g_hTagList, LVM_INSERTITEM, 0, (LPARAM)&item);
+
+    item.iSubItem = 1; item.pszText = (LPSTR)t.type.c_str();
+    SendMessageA(g_hTagList, LVM_SETITEM, 0, (LPARAM)&item);
+    item.iSubItem = 2; item.pszText = (LPSTR)(t.readonly ? "1" : "0");
+    SendMessageA(g_hTagList, LVM_SETITEM, 0, (LPARAM)&item);
+    item.iSubItem = 3; item.pszText = (LPSTR)t.max_limit.c_str();
+    SendMessageA(g_hTagList, LVM_SETITEM, 0, (LPARAM)&item);
+    item.iSubItem = 4; item.pszText = (LPSTR)t.fault_mode.c_str();
+    SendMessageA(g_hTagList, LVM_SETITEM, 0, (LPARAM)&item);
+    item.iSubItem = 5; item.pszText = (LPSTR)t.fault_value.c_str();
+    SendMessageA(g_hTagList, LVM_SETITEM, 0, (LPARAM)&item);
+    item.iSubItem = 6; item.pszText = (LPSTR)t.opc_item.c_str();
+    SendMessageA(g_hTagList, LVM_SETITEM, 0, (LPARAM)&item);
+    item.iSubItem = 7; item.pszText = (LPSTR)t.description.c_str();
+    SendMessageA(g_hTagList, LVM_SETITEM, 0, (LPARAM)&item);
+    item.iSubItem = 8; item.pszText = (LPSTR)(t.enabled ? "1" : "0");
+    SendMessageA(g_hTagList, LVM_SETITEM, 0, (LPARAM)&item);
+    return true;
+}
+
+static void LoadTagsToListView(const AppConfig& cfg) {
+    if (!g_hTagList) return;
+    SendMessageA(g_hTagList, LVM_DELETEALLITEMS, 0, 0);
+    for (size_t i = 0; i < cfg.tags.size(); ++i) {
+        TagMapping t = cfg.tags[i];
+        AddTagRow(t);
+    }
+}
+
+static bool ParseDouble(const char* s, double& out) {
+    if (!s || !*s) return false;
+    char* end = NULL;
+    out = strtod(s, &end);
+    return end != s && *end == '\0';
+}
+
+static bool AddressExists(int address) {
+    if (!g_hTagList) return false;
+    int count = (int)SendMessageA(g_hTagList, LVM_GETITEMCOUNT, 0, 0);
+    for (int i = 0; i < count; ++i) {
+        char buf[64] = {0};
+        LVITEM item;
+        memset(&item, 0, sizeof(item));
+        item.mask = LVIF_TEXT;
+        item.iItem = i;
+        item.iSubItem = 0;
+        item.pszText = buf;
+        SendMessageA(g_hTagList, LVM_GETITEMTEXT, i, (LPARAM)&item);
+        if (atoi(buf) == address) return true;
+    }
+    return false;
+}
+
+struct TagDialogState {
+    TagMapping tag;
+    bool ok;
+};
+
+static TagDialogState g_tagDlg;
+static HWND g_tagDlgHwnd = NULL;
+
+static LRESULT CALLBACK TagDialogProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    switch (msg) {
+        case WM_CREATE: {
+            HWND c;
+            c = CreateWindowExA(0, "STATIC", "Address:", WS_CHILD | WS_VISIBLE | SS_LEFT,
+                10, 12, 80, 20, hwnd, NULL, g_hInst, NULL);
+            (void)c;
+            CreateWindowExA(0, "EDIT", "", WS_CHILD | WS_VISIBLE | WS_BORDER | ES_AUTOHSCROLL,
+                100, 10, 100, 22, hwnd, (HMENU)3001, g_hInst, NULL);
+            CreateWindowExA(0, "STATIC", "Type:", WS_CHILD | WS_VISIBLE | SS_LEFT,
+                220, 12, 60, 20, hwnd, NULL, g_hInst, NULL);
+            c = CreateWindowExA(0, "COMBOBOX", "", WS_CHILD | WS_VISIBLE | CBS_DROPDOWNLIST,
+                280, 8, 130, 200, hwnd, (HMENU)3002, g_hInst, NULL);
+            SendMessageA(c, CB_ADDSTRING, 0, (LPARAM)"BOOL");
+            SendMessageA(c, CB_ADDSTRING, 0, (LPARAM)"16-bit");
+            SendMessageA(c, CB_ADDSTRING, 0, (LPARAM)"32-bit");
+            SendMessageA(c, CB_ADDSTRING, 0, (LPARAM)"FLOAT");
+            SendMessageA(c, CB_SETCURSEL, 1, 0);
+
+            CreateWindowExA(0, "STATIC", "OPC Item:", WS_CHILD | WS_VISIBLE | SS_LEFT,
+                10, 48, 90, 20, hwnd, NULL, g_hInst, NULL);
+            CreateWindowExA(0, "EDIT", "", WS_CHILD | WS_VISIBLE | WS_BORDER | ES_AUTOHSCROLL,
+                100, 46, 310, 22, hwnd, (HMENU)3003, g_hInst, NULL);
+
+            CreateWindowExA(0, "STATIC", "Max:", WS_CHILD | WS_VISIBLE | SS_LEFT,
+                10, 84, 60, 20, hwnd, NULL, g_hInst, NULL);
+            CreateWindowExA(0, "EDIT", "", WS_CHILD | WS_VISIBLE | WS_BORDER | ES_AUTOHSCROLL,
+                100, 82, 100, 22, hwnd, (HMENU)3004, g_hInst, NULL);
+            CreateWindowExA(0, "STATIC", "Fault value:", WS_CHILD | WS_VISIBLE | SS_LEFT,
+                220, 84, 110, 20, hwnd, NULL, g_hInst, NULL);
+            CreateWindowExA(0, "EDIT", "", WS_CHILD | WS_VISIBLE | WS_BORDER | ES_AUTOHSCROLL,
+                340, 82, 100, 22, hwnd, (HMENU)3005, g_hInst, NULL);
+
+            CreateWindowExA(0, "STATIC", "Fault mode:", WS_CHILD | WS_VISIBLE | SS_LEFT,
+                10, 118, 100, 20, hwnd, NULL, g_hInst, NULL);
+            c = CreateWindowExA(0, "COMBOBOX", "", WS_CHILD | WS_VISIBLE | CBS_DROPDOWNLIST,
+                120, 116, 160, 200, hwnd, (HMENU)3006, g_hInst, NULL);
+            SendMessageA(c, CB_ADDSTRING, 0, (LPARAM)"above_max");
+            SendMessageA(c, CB_ADDSTRING, 0, (LPARAM)"hold_last");
+            SendMessageA(c, CB_SETCURSEL, 0, 0);
+
+            c = CreateWindowExA(0, "BUTTON", "Read-only", WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX,
+                10, 155, 120, 24, hwnd, (HMENU)3007, g_hInst, NULL);
+            (void)c;
+            c = CreateWindowExA(0, "BUTTON", "Enabled", WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX,
+                160, 155, 120, 24, hwnd, (HMENU)3008, g_hInst, NULL);
+            SendMessageA(c, BM_SETCHECK, BST_CHECKED, 0);
+            (void)c;
+
+            CreateWindowExA(0, "BUTTON", "OK", WS_CHILD | WS_VISIBLE | BS_DEFPUSHBUTTON,
+                230, 210, 90, 28, hwnd, (HMENU)3009, g_hInst, NULL);
+            CreateWindowExA(0, "BUTTON", "Cancel", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
+                330, 210, 90, 28, hwnd, (HMENU)3010, g_hInst, NULL);
+            return 0;
+        }
+        case WM_COMMAND:
+            if (LOWORD(wp) == 3009) { // OK
+                TagMapping t;
+                char b[256];
+                char type[64] = {0};
+                char fmode[64] = {0};
+                double maxVal = 0, faultVal = 0;
+
+                GetWindowTextA(GetDlgItem(hwnd, 3001), b, sizeof(b));
+                t.address = atoi(b);
+                GetWindowTextA(GetDlgItem(hwnd, 3003), b, sizeof(b));
+                t.opc_item = b;
+
+                HWND typeCombo = GetDlgItem(hwnd, 3002);
+                int sel = (int)SendMessageA(typeCombo, CB_GETCURSEL, 0, 0);
+                if (sel == CB_ERR) sel = 1;
+                SendMessageA(typeCombo, CB_GETLBTEXT, sel, (LPARAM)type);
+                t.type = type;
+
+                GetWindowTextA(GetDlgItem(hwnd, 3004), b, sizeof(b));
+                if (!ParseDouble(b, maxVal)) {
+                    MessageBoxA(hwnd, "Max must be a number.", "Add tag", MB_OK | MB_ICONERROR);
+                    return 0;
+                }
+                t.max_limit = Dtos(maxVal);
+
+                GetWindowTextA(GetDlgItem(hwnd, 3005), b, sizeof(b));
+                if (!ParseDouble(b, faultVal)) {
+                    MessageBoxA(hwnd, "Fault value must be a number.", "Add tag", MB_OK | MB_ICONERROR);
+                    return 0;
+                }
+                t.fault_value = Dtos(faultVal);
+
+                HWND modeCombo = GetDlgItem(hwnd, 3006);
+                sel = (int)SendMessageA(modeCombo, CB_GETCURSEL, 0, 0);
+                if (sel == CB_ERR) sel = 0;
+                SendMessageA(modeCombo, CB_GETLBTEXT, sel, (LPARAM)fmode);
+                t.fault_mode = fmode;
+
+                t.readonly = (SendMessageA(GetDlgItem(hwnd, 3007), BM_GETCHECK, 0, 0) == BST_CHECKED);
+                t.enabled = (SendMessageA(GetDlgItem(hwnd, 3008), BM_GETCHECK, 0, 0) == BST_CHECKED);
+                t.description = "";
+
+                if (t.address < 0) {
+                    MessageBoxA(hwnd, "Address must be >= 0.", "Add tag", MB_OK | MB_ICONERROR);
+                    return 0;
+                }
+                if (t.opc_item.empty()) {
+                    MessageBoxA(hwnd, "OPC Item must not be empty.", "Add tag", MB_OK | MB_ICONERROR);
+                    return 0;
+                }
+                if (AddressExists(t.address)) {
+                    MessageBoxA(hwnd, "Address already exists.", "Add tag", MB_OK | MB_ICONERROR);
+                    return 0;
+                }
+
+                g_tagDlg.tag = t;
+                g_tagDlg.ok = true;
+                DestroyWindow(hwnd);
+                return 0;
+            }
+            if (LOWORD(wp) == 3010) { // Cancel
+                g_tagDlg.ok = false;
+                DestroyWindow(hwnd);
+                return 0;
+            }
+            return 0;
+        case WM_CLOSE:
+            g_tagDlg.ok = false;
+            DestroyWindow(hwnd);
+            return 0;
+    }
+    return DefWindowProcA(hwnd, msg, wp, lp);
+}
+
+static bool RegisterTagDialogClass() {
+    static bool done = false;
+    if (done) return true;
+    WNDCLASSA wc;
+    memset(&wc, 0, sizeof(wc));
+    wc.lpfnWndProc = TagDialogProc;
+    wc.hInstance = g_hInst;
+    wc.lpszClassName = "OpcModbusTagDialog";
+    wc.hbrBackground = (HBRUSH)(COLOR_WINDOW + 1);
+    wc.hCursor = LoadCursorA(NULL, IDC_ARROW);
+    done = (RegisterClassA(&wc) != 0);
+    return done;
+}
+
+static bool ShowAddTagDialog(TagMapping& out) {
+    if (!RegisterTagDialogClass()) return false;
+    g_tagDlg.ok = false;
+    EnableWindow(g_hwnd, FALSE);
+
+    HWND dlg = CreateWindowExA(0, "OpcModbusTagDialog", "Add tag",
+        WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX,
+        CW_USEDEFAULT, CW_USEDEFAULT, 440, 280, g_hwnd, NULL, g_hInst, NULL);
+    if (!dlg) {
+        EnableWindow(g_hwnd, TRUE);
+        return false;
+    }
+    g_tagDlgHwnd = dlg;
+    ShowWindow(dlg, SW_SHOW);
+    UpdateWindow(dlg);
+
+    MSG msg;
+    while (GetMessage(&msg, NULL, 0, 0) > 0) {
+        TranslateMessage(&msg);
+        DispatchMessage(&msg);
+    }
+
+    EnableWindow(g_hwnd, TRUE);
+    SetForegroundWindow(g_hwnd);
+    g_tagDlgHwnd = NULL;
+    if (g_tagDlg.ok) out = g_tagDlg.tag;
+    return g_tagDlg.ok;
+}
+
+static void OnAddTag() {
+    TagMapping t;
+    if (ShowAddTagDialog(t)) {
+        AddTagRow(t);
+        AppendLog("Tag added: address " + Itos(t.address) + ", item " + t.opc_item);
+    }
+}
+
+static void OnRemoveTag() {
+    if (!g_hTagList) return;
+    int sel = (int)SendMessageA(g_hTagList, LVM_GETNEXTITEM, -1, LVNI_SELECTED);
+    if (sel == -1) {
+        AppendLog("No tag selected.");
+        return;
+    }
+    int idx[1000];
+    int n = 0;
+    int i = sel;
+    while (i != -1 && n < 1000) {
+        idx[n++] = i;
+        i = (int)SendMessageA(g_hTagList, LVM_GETNEXTITEM, i, LVNI_SELECTED);
+    }
+    for (int k = n - 1; k >= 0; --k)
+        SendMessageA(g_hTagList, LVM_DELETEITEM, idx[k], 0);
+    AppendLog("Removed " + Itos(n) + " tag(s).");
+}
+
+static void OnLoadCsv() {
+    char file[MAX_PATH] = {0};
+    OPENFILENAMEA ofn;
+    memset(&ofn, 0, sizeof(ofn));
+    ofn.lStructSize = sizeof(ofn);
+    ofn.hwndOwner = g_hwnd;
+    ofn.lpstrFilter = "CSV Files\0*.csv\0All Files\0*.*\0";
+    ofn.lpstrFile = file;
+    ofn.nMaxFile = MAX_PATH;
+    ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST;
+    if (!GetOpenFileNameA(&ofn)) return;
+
+    RegisterMap rm;
+    std::string err;
+    if (!rm.importFromCsv(file, err)) {
+        AppendLog("CSV load failed: " + err);
+        return;
+    }
+
+    CollectConfigFromControls(g_cfg);
+    g_cfg.tags.clear();
+    for (size_t i = 0; i < rm.entries().size(); ++i) {
+        const RegisterEntry& e = rm.entries()[i];
+        TagMapping t;
+        t.address = (int)e.address;
+        t.type = RegisterMap::typeToString(e.type);
+        t.readonly = e.readonly;
+        t.max_limit = Dtos(e.max_limit);
+        t.fault_mode = e.fault_mode;
+        t.fault_value = Dtos(e.fault_value);
+        t.opc_item = e.opc_item;
+        t.description = e.description;
+        t.enabled = true;
+        g_cfg.tags.push_back(t);
+    }
+    LoadTagsToListView(g_cfg);
+    AppendLog("Loaded " + Itos((int)rm.entries().size()) + " tag(s) from " + file);
+}
+
+static std::wstring ToWide(const std::string& s) {
+    int n = MultiByteToWideChar(CP_ACP, 0, s.c_str(), -1, NULL, 0);
+    if (n <= 0) return std::wstring();
+    std::wstring w(n, L'\0');
+    MultiByteToWideChar(CP_ACP, 0, s.c_str(), -1, &w[0], n);
+    return w;
+}
+
+static bool TestOpcConnection(const std::string& progId, std::string& err) {
+    err.clear();
+    if (progId.empty()) {
+        err = "OPC ProgID is empty";
+        return false;
+    }
+    HRESULT hr = CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
+    bool weInitialized = (hr == S_OK);
+    if (FAILED(hr)) {
+        char buf[128];
+        sprintf(buf, "CoInitializeEx failed (0x%08lX)", hr);
+        err = buf;
+        if (weInitialized) CoUninitialize();
+        return false;
+    }
+
+    CLSID clsid;
+    hr = CLSIDFromProgID(ToWide(progId).c_str(), &clsid);
+    if (FAILED(hr)) {
+        err = "ProgID not found in registry: " + progId;
+        if (weInitialized) CoUninitialize();
+        return false;
+    }
+
+    IUnknown* p = NULL;
+    hr = CoCreateInstance(clsid, NULL, CLSCTX_ALL, IID_IUnknown, (void**)&p);
+    if (FAILED(hr)) {
+        err = "Cannot create OPC server (CoCreateInstance failed)";
+        if (weInitialized) CoUninitialize();
+        return false;
+    }
+    if (p) p->Release();
+    if (weInitialized) CoUninitialize();
+    return true;
+}
+
+static bool TestModbusPort(const AppConfig& cfg, std::string& err) {
+    err.clear();
+    if (cfg.com_port.empty()) {
+        err = "COM port is empty";
+        return false;
+    }
+    HANDLE h = CreateFileA(cfg.com_port.c_str(), GENERIC_READ | GENERIC_WRITE, 0,
+        NULL, OPEN_EXISTING, 0, NULL);
+    if (h == INVALID_HANDLE_VALUE) {
+        err = "Cannot open " + cfg.com_port + " (error " + Itos(GetLastError()) + ")";
+        return false;
+    }
+    DCB dcb;
+    memset(&dcb, 0, sizeof(dcb));
+    dcb.DCBlength = sizeof(dcb);
+    if (!GetCommState(h, &dcb)) {
+        CloseHandle(h);
+        err = "GetCommState failed";
+        return false;
+    }
+    dcb.BaudRate = (DWORD)cfg.baud_rate;
+    dcb.ByteSize = (BYTE)cfg.data_bits;
+    dcb.Parity = (cfg.parity == 'E') ? EVENPARITY : ((cfg.parity == 'O') ? ODDPARITY : NOPARITY);
+    dcb.StopBits = (cfg.stop_bits == 2) ? TWOSTOPBITS : ONESTOPBIT;
+    if (!SetCommState(h, &dcb)) {
+        DWORD e = GetLastError();
+        CloseHandle(h);
+        err = "SetCommState failed (error " + Itos(e) + ")";
+        return false;
+    }
+    CloseHandle(h);
+    return true;
+}
+
+static void OnTestConnection() {
+    CollectConfigFromControls(g_cfg);
+    std::string err;
+
+    bool opc = TestOpcConnection(g_cfg.opc_prog_id, err);
+    AppendLog(std::string("OPC test: ") + (opc ? "OK" : "FAILED - " + err));
+
+    bool port = TestModbusPort(g_cfg, err);
+    AppendLog(std::string("Modbus port test: ") + (port ? "OK" : "FAILED - " + err));
+
+    UpdateCounter(g_cfg);
+}
+
+static void OnSaveConfig() {
+    CollectConfigFromControls(g_cfg);
+    std::string err = g_cfg.validate();
+    if (!err.empty()) {
+        AppendLog("Validation failed: " + err);
+        return;
+    }
+    if (!g_cfg.save(g_cfgPath)) {
+        AppendLog("Failed to save config: " + g_cfgPath);
+        return;
+    }
+    AppendLog("Config saved: " + g_cfgPath);
+}
+
+static void OnInstallService() {
+    CollectConfigFromControls(g_cfg);
+    std::string err = g_cfg.validate();
+    if (!err.empty()) {
+        AppendLog("Cannot install: " + err);
+        return;
+    }
+    if (!g_cfg.save(g_cfgPath)) {
+        AppendLog("Failed to save config: " + g_cfgPath);
+        return;
+    }
+    if (InstallService(g_cfgPath)) AppendLog("Service installed successfully.");
+    else AppendLog("Service installation failed. See log.");
+}
+
+static void OnStartService() {
+    CollectConfigFromControls(g_cfg);
+    if (StartServiceCmd()) AppendLog("Service start command completed.");
+    else AppendLog("Service start command failed. See log.");
+}
+
+static void OnStopService() {
+    CollectConfigFromControls(g_cfg);
+    if (StopServiceCmd()) AppendLog("Service stop command completed.");
+    else AppendLog("Service stop command failed. See log.");
+}
+
+static void OnUninstallService() {
+    CollectConfigFromControls(g_cfg);
+    if (UninstallService()) AppendLog("Service uninstall command completed.");
+    else AppendLog("Service uninstall command failed. See log.");
+}
+
+static void OnStatusService() {
+    CollectConfigFromControls(g_cfg);
+    std::string state;
+    if (GetServiceStateText(state)) {
+        AppendLog("Service status: " + state);
+        char buf[128];
+        sprintf(buf, "Service: %s", state.c_str());
+        SetWindowTextA(g_hCounter, buf);
+    } else {
+        AppendLog("Service not installed or not accessible.");
+    }
+}
+
+static void CollectConfigFromControls(AppConfig& cfg) {
+    char buf[512];
+
+    if (g_hOpcEdit) { GetWindowTextA(g_hOpcEdit, buf, sizeof(buf)); cfg.opc_prog_id = buf; }
+    if (g_hBaudEdit) { GetWindowTextA(g_hBaudEdit, buf, sizeof(buf)); cfg.baud_rate = atoi(buf); }
+    if (g_hDataEdit) { GetWindowTextA(g_hDataEdit, buf, sizeof(buf)); cfg.data_bits = atoi(buf); }
+    if (g_hStopEdit) { GetWindowTextA(g_hStopEdit, buf, sizeof(buf)); cfg.stop_bits = atoi(buf); }
+    if (g_hParityCombo) {
+        int p = (int)SendMessageA(g_hParityCombo, CB_GETCURSEL, 0, 0);
+        cfg.parity = (p == 0) ? 'N' : ((p == 1) ? 'E' : 'O');
+    }
+    if (g_hSlaveEdit) { GetWindowTextA(g_hSlaveEdit, buf, sizeof(buf)); cfg.slave_id = atoi(buf); }
+    if (g_hPollEdit) { GetWindowTextA(g_hPollEdit, buf, sizeof(buf)); cfg.poll_interval_ms = atoi(buf); }
+    if (g_hComCombo) {
+        int port = (int)SendMessageA(g_hComCombo, CB_GETCURSEL, 0, 0);
+        if (port != CB_ERR) {
+            char pbuf[64] = {0};
+            SendMessageA(g_hComCombo, CB_GETLBTEXT, port, (LPARAM)pbuf);
+            cfg.com_port = pbuf;
+        }
+    }
+
+    cfg.tags.clear();
+    if (g_hTagList) {
+        int count = (int)SendMessageA(g_hTagList, LVM_GETITEMCOUNT, 0, 0);
+        for (int i = 0; i < count; ++i) {
+            TagMapping t;
+            char b0[128], b1[128], b2[32], b3[128], b4[128], b5[128], b6[512], b7[512], b8[32];
+            LVITEM item;
+            memset(&item, 0, sizeof(item));
+            item.mask = LVIF_TEXT;
+            item.iItem = i;
+
+            item.iSubItem = 0; item.pszText = b0;
+            SendMessageA(g_hTagList, LVM_GETITEMTEXT, i, (LPARAM)&item);
+            t.address = atoi(b0);
+
+            item.iSubItem = 1; item.pszText = b1;
+            SendMessageA(g_hTagList, LVM_GETITEMTEXT, i, (LPARAM)&item);
+            t.type = b1;
+
+            item.iSubItem = 2; item.pszText = b2;
+            SendMessageA(g_hTagList, LVM_GETITEMTEXT, i, (LPARAM)&item);
+            t.readonly = (atoi(b2) != 0);
+
+            item.iSubItem = 3; item.pszText = b3;
+            SendMessageA(g_hTagList, LVM_GETITEMTEXT, i, (LPARAM)&item);
+            t.max_limit = b3;
+
+            item.iSubItem = 4; item.pszText = b4;
+            SendMessageA(g_hTagList, LVM_GETITEMTEXT, i, (LPARAM)&item);
+            t.fault_mode = b4;
+
+            item.iSubItem = 5; item.pszText = b5;
+            SendMessageA(g_hTagList, LVM_GETITEMTEXT, i, (LPARAM)&item);
+            t.fault_value = b5;
+
+            item.iSubItem = 6; item.pszText = b6;
+            SendMessageA(g_hTagList, LVM_GETITEMTEXT, i, (LPARAM)&item);
+            t.opc_item = b6;
+
+            item.iSubItem = 7; item.pszText = b7;
+            SendMessageA(g_hTagList, LVM_GETITEMTEXT, i, (LPARAM)&item);
+            t.description = b7;
+
+            item.iSubItem = 8; item.pszText = b8;
+            SendMessageA(g_hTagList, LVM_GETITEMTEXT, i, (LPARAM)&item);
+            t.enabled = (atoi(b8) != 0);
+
+            cfg.tags.push_back(t);
+        }
+    }
+}
+
+static void ApplyConfigToControls(const AppConfig& cfg) {
+    if (g_hOpcEdit) SetWindowTextA(g_hOpcEdit, cfg.opc_prog_id.c_str());
+    if (g_hBaudEdit) SetWindowTextA(g_hBaudEdit, Itos(cfg.baud_rate).c_str());
+    if (g_hDataEdit) SetWindowTextA(g_hDataEdit, Itos(cfg.data_bits).c_str());
+    if (g_hStopEdit) SetWindowTextA(g_hStopEdit, Itos(cfg.stop_bits).c_str());
+    if (g_hParityCombo)
+        SendMessageA(g_hParityCombo, CB_SETCURSEL,
+            cfg.parity == 'N' ? 0 : (cfg.parity == 'E' ? 1 : 2), 0);
+    if (g_hSlaveEdit) SetWindowTextA(g_hSlaveEdit, Itos(cfg.slave_id).c_str());
+    if (g_hPollEdit) SetWindowTextA(g_hPollEdit, Itos(cfg.poll_interval_ms).c_str());
+    if (g_hComCombo) {
+        int sel = (int)SendMessageA(g_hComCombo, CB_FINDSTRING, -1, (LPARAM)cfg.com_port.c_str());
+        if (sel != CB_ERR) SendMessageA(g_hComCombo, CB_SETCURSEL, sel, 0);
+        else SendMessageA(g_hComCombo, CB_SETCURSEL, 0, 0);
+    }
+    LoadTagsToListView(cfg);
+    UpdateCounter(cfg);
+}
+
+static void CreateControls(HWND hwnd) {
+    g_hwnd = hwnd;
+
+    CreateWindowExA(0, "STATIC", "OPC DA Server:", WS_CHILD | WS_VISIBLE | SS_LEFT,
+        10, 10, 120, 20, hwnd, NULL, g_hInst, NULL);
+    g_hOpcEdit = CreateWindowExA(0, "EDIT", "", WS_CHILD | WS_VISIBLE | WS_BORDER | ES_AUTOHSCROLL,
+        140, 8, 380, 22, hwnd, (HMENU)IDC_OPC_PROGID_EDIT, g_hInst, NULL);
+    g_hListBtn = CreateWindowExA(0, "BUTTON", "List servers", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
+        540, 8, 140, 26, hwnd, (HMENU)IDC_LIST_SERVERS_BTN, g_hInst, NULL);
+
+    CreateWindowExA(0, "STATIC", "COM port:", WS_CHILD | WS_VISIBLE | SS_LEFT,
+        10, 42, 70, 20, hwnd, NULL, g_hInst, NULL);
+    g_hComCombo = CreateWindowExA(0, "COMBOBOX", "", WS_CHILD | WS_VISIBLE | CBS_DROPDOWNLIST,
+        90, 40, 100, 200, hwnd, (HMENU)IDC_COM_PORT_COMBO, g_hInst, NULL);
+    CreateWindowExA(0, "STATIC", "Baud:", WS_CHILD | WS_VISIBLE | SS_LEFT,
+        200, 42, 40, 20, hwnd, NULL, g_hInst, NULL);
+    g_hBaudEdit = CreateWindowExA(0, "EDIT", "9600", WS_CHILD | WS_VISIBLE | WS_BORDER | ES_AUTOHSCROLL,
+        250, 38, 70, 22, hwnd, (HMENU)IDC_BAUD_EDIT, g_hInst, NULL);
+    CreateWindowExA(0, "STATIC", "Data:", WS_CHILD | WS_VISIBLE | SS_LEFT,
+        330, 42, 40, 20, hwnd, NULL, g_hInst, NULL);
+    g_hDataEdit = CreateWindowExA(0, "EDIT", "8", WS_CHILD | WS_VISIBLE | WS_BORDER | ES_AUTOHSCROLL,
+        380, 38, 40, 22, hwnd, (HMENU)IDC_DATABITS_EDIT, g_hInst, NULL);
+    CreateWindowExA(0, "STATIC", "Stop:", WS_CHILD | WS_VISIBLE | SS_LEFT,
+        430, 42, 40, 20, hwnd, NULL, g_hInst, NULL);
+    g_hStopEdit = CreateWindowExA(0, "EDIT", "1", WS_CHILD | WS_VISIBLE | WS_BORDER | ES_AUTOHSCROLL,
+        480, 38, 40, 22, hwnd, (HMENU)IDC_STOPBITS_EDIT, g_hInst, NULL);
+    CreateWindowExA(0, "STATIC", "Parity:", WS_CHILD | WS_VISIBLE | SS_LEFT,
+        530, 42, 50, 20, hwnd, NULL, g_hInst, NULL);
+    g_hParityCombo = CreateWindowExA(0, "COMBOBOX", "", WS_CHILD | WS_VISIBLE | CBS_DROPDOWN,
+        590, 38, 70, 120, hwnd, (HMENU)IDC_PARITY_COMBO, g_hInst, NULL);
+    SendMessageA(g_hParityCombo, CB_ADDSTRING, 0, (LPARAM)"N");
+    SendMessageA(g_hParityCombo, CB_ADDSTRING, 0, (LPARAM)"E");
+    SendMessageA(g_hParityCombo, CB_ADDSTRING, 0, (LPARAM)"O");
+    SendMessageA(g_hParityCombo, CB_SETCURSEL, 0, 0);
+
+    CreateWindowExA(0, "STATIC", "Slave ID:", WS_CHILD | WS_VISIBLE | SS_LEFT,
+        10, 74, 70, 20, hwnd, NULL, g_hInst, NULL);
+    g_hSlaveEdit = CreateWindowExA(0, "EDIT", "1", WS_CHILD | WS_VISIBLE | WS_BORDER | ES_AUTOHSCROLL,
+        90, 72, 60, 22, hwnd, (HMENU)IDC_SLAVEID_EDIT, g_hInst, NULL);
+    CreateWindowExA(0, "STATIC", "Poll interval (ms):", WS_CHILD | WS_VISIBLE | SS_LEFT,
+        170, 74, 130, 20, hwnd, NULL, g_hInst, NULL);
+    g_hPollEdit = CreateWindowExA(0, "EDIT", "1000", WS_CHILD | WS_VISIBLE | WS_BORDER | ES_AUTOHSCROLL,
+        310, 72, 100, 22, hwnd, (HMENU)IDC_POLL_EDIT, g_hInst, NULL);
+    g_hTestBtn = CreateWindowExA(0, "BUTTON", "Test connection", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
+        430, 68, 160, 30, hwnd, (HMENU)IDC_TEST_CONN_BTN, g_hInst, NULL);
+
+    CreateWindowExA(0, "STATIC", "Tags:", WS_CHILD | WS_VISIBLE | SS_LEFT,
+        10, 108, 120, 20, hwnd, NULL, g_hInst, NULL);
+    g_hTagList = CreateWindowExA(0, "SysListView32", "", WS_CHILD | WS_VISIBLE | WS_BORDER |
+        LVS_REPORT | LVS_SHOWSELALWAYS | LVS_SORTASCENDING,
+        10, 128, 940, 240, hwnd, (HMENU)IDC_TAG_LISTVIEW, g_hInst, NULL);
+
+    LVCOLUMN col;
+    memset(&col, 0, sizeof(col));
+    col.mask = LVCF_TEXT | LVCF_WIDTH | LVCF_SUBITEM;
+
+    col.cx = 60; col.pszText = "Address"; col.iSubItem = 0;
+    SendMessageA(g_hTagList, LVM_INSERTCOLUMN, 0, (LPARAM)&col);
+    col.cx = 80; col.pszText = "Type"; col.iSubItem = 1;
+    SendMessageA(g_hTagList, LVM_INSERTCOLUMN, 1, (LPARAM)&col);
+    col.cx = 40; col.pszText = "RO"; col.iSubItem = 2;
+    SendMessageA(g_hTagList, LVM_INSERTCOLUMN, 2, (LPARAM)&col);
+    col.cx = 80; col.pszText = "Max"; col.iSubItem = 3;
+    SendMessageA(g_hTagList, LVM_INSERTCOLUMN, 3, (LPARAM)&col);
+    col.cx = 110; col.pszText = "Fault mode"; col.iSubItem = 4;
+    SendMessageA(g_hTagList, LVM_INSERTCOLUMN, 4, (LPARAM)&col);
+    col.cx = 90; col.pszText = "Fault value"; col.iSubItem = 5;
+    SendMessageA(g_hTagList, LVM_INSERTCOLUMN, 5, (LPARAM)&col);
+    col.cx = 260; col.pszText = "OPC Item"; col.iSubItem = 6;
+    SendMessageA(g_hTagList, LVM_INSERTCOLUMN, 6, (LPARAM)&col);
+    col.cx = 240; col.pszText = "Description"; col.iSubItem = 7;
+    SendMessageA(g_hTagList, LVM_INSERTCOLUMN, 7, (LPARAM)&col);
+    col.cx = 70; col.pszText = "En"; col.iSubItem = 8;
+    SendMessageA(g_hTagList, LVM_INSERTCOLUMN, 8, (LPARAM)&col);
+
+    g_hTagAdd = CreateWindowExA(0, "BUTTON", "Add tag", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
+        10, 380, 90, 28, hwnd, (HMENU)IDC_TAG_ADD_BTN, g_hInst, NULL);
+    g_hTagRemove = CreateWindowExA(0, "BUTTON", "Remove tag", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
+        110, 380, 110, 28, hwnd, (HMENU)IDC_TAG_REMOVE_BTN, g_hInst, NULL);
+    g_hTagLoad = CreateWindowExA(0, "BUTTON", "Load CSV", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
+        230, 380, 110, 28, hwnd, (HMENU)IDC_TAG_LOAD_CSV_BTN, g_hInst, NULL);
+    g_hSaveCfg = CreateWindowExA(0, "BUTTON", "Save config", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
+        350, 380, 130, 28, hwnd, (HMENU)IDC_SAVE_CONFIG_BTN, g_hInst, NULL);
+
+    CreateWindowExA(0, "STATIC", "Service:", WS_CHILD | WS_VISIBLE | SS_LEFT,
+        10, 420, 120, 20, hwnd, NULL, g_hInst, NULL);
+    g_hInstall = CreateWindowExA(0, "BUTTON", "Install service", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
+        10, 445, 140, 28, hwnd, (HMENU)IDC_INSTALL_SVC_BTN, g_hInst, NULL);
+    g_hStart = CreateWindowExA(0, "BUTTON", "Start service", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
+        160, 445, 120, 28, hwnd, (HMENU)IDC_START_SVC_BTN, g_hInst, NULL);
+    g_hStop = CreateWindowExA(0, "BUTTON", "Stop service", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
+        290, 445, 120, 28, hwnd, (HMENU)IDC_STOP_SVC_BTN, g_hInst, NULL);
+    g_hStatus = CreateWindowExA(0, "BUTTON", "Status", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
+        420, 445, 90, 28, hwnd, (HMENU)IDC_STATUS_SVC_BTN, g_hInst, NULL);
+    g_hUninstall = CreateWindowExA(0, "BUTTON", "Uninstall service", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
+        520, 445, 160, 28, hwnd, (HMENU)IDC_UNINSTALL_SVC_BTN, g_hInst, NULL);
+
+    g_hLog = CreateWindowExA(0, "EDIT", "", WS_CHILD | WS_VISIBLE | WS_BORDER |
+        ES_MULTILINE | ES_AUTOVSCROLL | WS_VSCROLL,
+        10, 490, 940, 140, hwnd, (HMENU)IDC_LOG_STATIC, g_hInst, NULL);
+    g_hCounter = CreateWindowExA(0, "STATIC", "", WS_CHILD | WS_VISIBLE | SS_LEFT,
+        10, 640, 940, 20, hwnd, (HMENU)IDC_COUNTER_STATIC, g_hInst, NULL);
+}
+
+static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    switch (msg) {
+        case WM_CREATE: {
+            CreateControls(hwnd);
+            PopulateComPorts();
+
+            if (g_cfg.load(g_cfgPath)) {
+                ApplyConfigToControls(g_cfg);
+                AppendLog("Config loaded: " + g_cfgPath);
+            } else {
+                AppendLog("No config found, using defaults.");
+            }
+
+            std::string state;
+            if (GetServiceStateText(state)) AppendLog("Service status: " + state);
+            else AppendLog("Service not installed (or not accessible).");
+            return 0;
+        }
+        case WM_COMMAND:
+            switch (LOWORD(wp)) {
+                case IDC_LIST_SERVERS_BTN: PopulateOpcServers(); break;
+                case IDC_TEST_CONN_BTN: OnTestConnection(); break;
+                case IDC_TAG_ADD_BTN: OnAddTag(); break;
+                case IDC_TAG_REMOVE_BTN: OnRemoveTag(); break;
+                case IDC_TAG_LOAD_CSV_BTN: OnLoadCsv(); break;
+                case IDC_SAVE_CONFIG_BTN: OnSaveConfig(); break;
+                case IDC_INSTALL_SVC_BTN: OnInstallService(); break;
+                case IDC_START_SVC_BTN: OnStartService(); break;
+                case IDC_STOP_SVC_BTN: OnStopService(); break;
+                case IDC_STATUS_SVC_BTN: OnStatusService(); break;
+                case IDC_UNINSTALL_SVC_BTN: OnUninstallService(); break;
+                default: return 0;
+            }
+            return 0;
+        case WM_CLOSE:
+            DestroyWindow(hwnd);
+            return 0;
+        case WM_DESTROY:
+            PostQuitMessage(0);
+            return 0;
+    }
+    return DefWindowProcA(hwnd, msg, wp, lp);
+}
+
+void GuiInit(HINSTANCE hInst, const std::string& configPath) {
+    g_hInst = hInst;
+    g_cfgPath = configPath;
+}
+
+HWND GuiGetMainHwnd() {
+    return g_hwnd;
+}
+
+int GuiMessageLoop() {
+    MSG msg;
+    while (GetMessage(&msg, NULL, 0, 0) > 0) {
+        TranslateMessage(&msg);
+        DispatchMessage(&msg);
+    }
+    return (int)msg.wParam;
+}
+
+int GuiCreateAndRun(HINSTANCE hInst, int nCmdShow) {
+    g_hInst = hInst;
+
+    INITCOMMONCONTROLSEX icc;
+    icc.dwSize = sizeof(icc);
+    icc.dwICC = ICC_LISTVIEW_CLASSES;
+    InitCommonControlsEx(&icc);
+
+    WNDCLASSA wc;
+    memset(&wc, 0, sizeof(wc));
+    wc.style = CS_HREDRAW | CS_VREDRAW;
+    wc.lpfnWndProc = WndProc;
+    wc.hInstance = hInst;
+    wc.hbrBackground = (HBRUSH)(COLOR_WINDOW + 1);
+    wc.lpszClassName = "OpcModbusXP";
+    wc.hCursor = LoadCursorA(NULL, IDC_ARROW);
+
+    if (!RegisterClassA(&wc)) {
+        MessageBoxA(NULL, "RegisterClassA failed", "Error", MB_OK);
+        return 1;
+    }
+
+    HWND hwnd = CreateWindowExA(0, "OpcModbusXP", "opcda-to-modbus-rtu-XP-only",
+        WS_OVERLAPPEDWINDOW, CW_USEDEFAULT, CW_USEDEFAULT, 980, 700,
+        NULL, NULL, hInst, NULL);
+    if (!hwnd) {
+        MessageBoxA(NULL, "CreateWindowExA failed", "Error", MB_OK);
+        return 1;
+    }
+
+    ShowWindow(hwnd, nCmdShow);
+    UpdateWindow(hwnd);
+    return GuiMessageLoop();
 }
