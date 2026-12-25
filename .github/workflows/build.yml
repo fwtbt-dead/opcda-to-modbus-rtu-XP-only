@@ -1,0 +1,66 @@
+name: Build (MinGW-w64 i686, Windows XP SP3)
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+jobs:
+  build:
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install MinGW-w64 i686
+        run: |
+          choco install mingw -y --no-progress || true
+          # Ensure i686-w64-mingw32-g++ is available
+          where i686-w64-mingw32-g++ || where g++ || echo "MinGW not found via choco, trying msys2"
+
+      - name: Setup MSYS2 MinGW-w64 (fallback)
+        if: failure()
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: mingw32
+          install: >-
+            mingw-w64-i686-gcc
+            mingw-w64-i686-gcc-fortran
+            mingw-w64-i686-gcc-ada
+            mingw-w64-i686-gcc-objc
+            mingw-w64-i686-gcc-obj-c++
+            mingw-w64-i686-gcc-libs
+            mingw-w64-i686-make
+            mingw-w64-i686-crt
+            mingw-w64-i686-headers
+            mingw-w64-i686-winpthreads
+            mingw-w64-i686-binutils
+
+      - name: Verify compiler
+        run: |
+          i686-w64-mingw32-g++ --version || g++ --version
+
+      - name: Build (Makefile)
+        run: |
+          i686-w64-mingw32-g++ -std=c++98 -O2 -Wall -Wextra -DWINVER=0x0501 -D_WIN32_WINNT=0x0501 -D_WIN32_IE=0x0600 -Iinclude src\*.cpp -o opcda_modbus.exe -mwindows -Wl,--subsystem,windows,5.00 -static-libgcc -static-libstdc++ -lole32 -loleaut32 -luuid -lcomctl32 -lcomdlg32
+        shell: cmd
+
+      - name: PE subsystem check (XP SP3)
+        run: |
+          python scripts/check_xp_compat.py opcda_modbus.exe
+        shell: cmd
+
+      - name: Offline tests
+        run: |
+          python tests/test_csv.py
+          python tests/test_above_max.py
+          python tests/test_frames.py
+        shell: cmd
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: opcda-modbus-xp
+          path: opcda_modbus.exe
