@@ -206,8 +206,9 @@ bool RegisterMap::importFromCsv(const std::string& path, std::string& err) {
             else cur += line[i];
         }
         cols.push_back(cur);
-        if (cols.size() < 6) { err = "line " + std::to_string? no; // avoid C++11? use ostringstream
-            std::ostringstream o; o << "line " << lineno << ": too few columns"; err = o.str(); return false; }
+        if (cols.size() < 6) {
+            std::ostringstream o; o << "line " << lineno << ": too few columns"; err = o.str(); return false;
+        }
         // parse
         RegisterEntry e;
         // address
