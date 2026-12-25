@@ -96,6 +96,14 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR lpCmdLine, int nCmdShow) {
         if (r) return 0;
     }
 
+    // GUI mode - create default config if missing
+    {
+        std::string cfgPath = GetConfigPath(argc, NULL);
+        CreateDefaultConfig(cfgPath);
+        FILE* cfgLog = fopen("C:\\config_create.log", "w");
+        if (cfgLog) { fprintf(cfgLog, "Default config created at %s\n", cfgPath.c_str()); fclose(cfgLog); }
+    }
+
     // GUI mode
     WNDCLASSA wc;
     memset(&wc, 0, sizeof(wc));

@@ -140,3 +140,11 @@ std::string GetConfigPath(int argc, char** argv) {
     }
     return GetExeDir() + "\\opcda_modbus.ini";
 }
+
+bool CreateDefaultConfig(const std::string& path) {
+    if (GetFileAttributesA(path.c_str()) != INVALID_FILE_ATTRIBUTES) {
+        return false; // already exists
+    }
+    AppConfig cfg;
+    return cfg.save(path);
+}
