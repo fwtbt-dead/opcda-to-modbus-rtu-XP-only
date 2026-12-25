@@ -42,6 +42,24 @@ jobs:
         run: |
           make
 
+      - name: Patch PE subsystem version to 5.0 (Windows XP)
+        shell: pwsh
+        run: |
+          python -c "
+import struct
+path = 'opcda_modbus.exe'
+with open(path, 'rb') as f:
+    data = bytearray(f.read())
+pe_offset = struct.unpack('<I', data[0x3C:0x40])[0]
+maj_off = pe_offset + 24 + 40
+min_off = pe_offset + 24 + 42
+data[maj_off:maj_off+2] = struct.pack('<H', 5)
+data[min_off:min_off+2] = struct.pack('<H', 0)
+with open(path, 'wb') as f:
+    f.write(data)
+print('PE subsystem version patched to 5.0')
+"
+
       - name: PE subsystem check (XP SP3)
         shell: msys2 {0}
         run: |
