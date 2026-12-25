@@ -35,7 +35,7 @@
 ## Быстрый старт
 
 ### Скачать готовый бинарник
-1. Скачайте `opcda_modbus.exe` из [GitHub Releases](https://github.com/fwtbt-dead/opcda-to-modbus-rtu-XP-only/releases/tag/v0.1.0)
+1. Скачайте `opcda_modbus.exe` из [GitHub Releases](https://github.com/fwtbt-dead/opcda-to-modbus-rtu-XP-only/releases/tag/v0.2.0)
    или из артефакта CI (`opcda-modbus-xp`).
 2. Поместите в чистую папку. Бинарник **автономный** — не требует сторонних DLL.
 3. Запустите `opcda_modbus.exe`.
