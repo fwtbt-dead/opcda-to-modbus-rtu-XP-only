@@ -123,6 +123,15 @@ std::string GetExeDir() {
     return path;
 }
 
+std::string NormalizePath(const std::string& path, const std::string& baseDir) {
+    if (path.empty()) return path;
+    // If already absolute (has drive letter or starts with \\), return as-is
+    if (path.size() >= 2 && path[1] == ':') return path;
+    if (path.size() >= 2 && path[0] == '\\' && path[1] == '\\') return path;
+    // Relative path - prepend base dir
+    return baseDir + "\\" + path;
+}
+
 std::string GetConfigPath(int argc, char** argv) {
     for (int i = 1; i < argc; ++i) {
         if (std::string(argv[i]) == "--config" && i + 1 < argc) {

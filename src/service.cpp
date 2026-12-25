@@ -53,6 +53,9 @@ void ServiceMain(DWORD argc, LPTSTR* argv) {
     if (g_ConfigPath.empty()) {
         g_ConfigPath = GetConfigPath(0, NULL);
     }
+    // Normalize config path relative to exe dir
+    std::string exeDir = GetExeDir();
+    g_ConfigPath = NormalizePath(g_ConfigPath, exeDir);
 
     AppConfig cfg;
     if (!cfg.load(g_ConfigPath)) {

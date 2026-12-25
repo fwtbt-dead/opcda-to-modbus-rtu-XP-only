@@ -36,5 +36,6 @@ struct AppConfig {
 
 std::string GetConfigPath(int argc, char** argv);
 std::string GetExeDir();
+std::string NormalizePath(const std::string& path, const std::string& baseDir);
 
 #endif
