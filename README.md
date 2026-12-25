@@ -17,7 +17,7 @@
 | `OpcClient` | `src/opc_client.cpp`, `include/opc_client.h` | Локальный OPC DA клиент: COM STA в отдельном потоке, ProgID, browse, подписка с контролем Quality, потокобезопасный буфер (`CRITICAL_SECTION`) |
 | `Config` | `src/config.cpp`, `include/config.h` | Загрузка/сохранение INI-конфига, валидация параметров |
 | `Service` | `src/service.cpp`, `include/service.h` | Windows Service (SCM): установка/запуск/остановка/удаление |
-| GUI | `src/gui.cpp`, `src/main.cpp` | Минимальный Win32 GUI: настройка OPC/COM/Slave ID, таблица карты, счётчики |
+| GUI | `src/gui.cpp`, `src/main.cpp` | Win32 GUI: настройка OPC/COM/Parity/Slave ID, таблица тегов (добавить/удалить/загрузить CSV), проверка подключения, установка/запуск/остановка/статус/удаление службы, лог |
 
 ## Требования
 
@@ -40,9 +40,40 @@
 2. Поместите в чистую папку. Бинарник **автономный** — не требует сторонних DLL.
 3. Запустите `opcda_modbus.exe`.
 
-### Параметры запуска
-GUI-приложение (без командной строки). Настройка OPC/COM/Slave ID и карты регистров
-выполняется через интерфейс.
+### Режим GUI и параметры запуска
+
+Без команд запускается GUI. При первом запуске он автоматически создаёт
+`opcda_modbus.ini` рядом с `.exe`, если файла нет, и загружает настройки/карту тегов.
+
+Возможности GUI:
+- OPC DA ProgID (поле + «List servers» из известных ProgID реестра), COM-порт
+  (список из `HARDWARE\DEVICEMAP\SERIALCOMM`), baud/data/stop/parity, Slave ID,
+  интервал опроса.
+- **Test connection**: проверяет, что OPC ProgID регистрируется и создаётся COM-объект,
+  и что COM-порт открывается с заданными настройками (`SetCommState`). Результат
+  пишется в лог и статусную строку.
+- **Теги**: добавление (Address, Type, OPC Item, Max, Fault value, Fault mode, RO/Enabled),
+  удаление выбранных, `Load CSV`, `Save config`.
+- **Служба**: `Install service`, `Start service`, `Stop service`, `Status`,
+  `Uninstall service`. Результаты пишутся в лог; при необходимости показывается диалог.
+
+Лог: `<папка exe>\opcda_modbus.log` (или путь из `log_file`), с метками времени;
+создаётся автоматически.
+
+Командная строка (служба/скрипты):
+```bat
+opcda_modbus.exe --install-service
+opcda_modbus.exe --start-service
+opcda_modbus.exe --stop-service
+opcda_modbus.exe --status-service
+opcda_modbus.exe --uninstall-service
+opcda_modbus.exe --config C:\path\config.ini --install-service
+opcda_modbus.exe --status-service --no-dialog
+```
+
+`--status-service` пишет результат в лог и, если запуск без консоли, показывает
+диалог. Код возврата: `0` — команда выполнена/служба установлена, `1` — ошибка
+(например, служба не установлена). `--no-dialog` только для скриптов (без диалогов).
 
 ### Формат конфига (INI)
 
@@ -125,6 +156,8 @@ opcda_modbus.exe --uninstall-service
 ```bat
 opcda_modbus.exe --status-service
 ```
+Выводит состояние в консоль/диалог и пишет запись в `opcda_modbus.log` рядом с `.exe`.
+Код возврата `0`, если служба установлена (включая STOPPED), и `1`, если не установлена.
 
 ### Явный путь к конфигу
 ```bat
