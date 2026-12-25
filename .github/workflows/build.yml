@@ -29,53 +29,26 @@ jobs:
             mingw-w64-i686-gcc
             mingw-w64-i686-binutils
             make
-
-      - name: Add MinGW-w64 to PATH
-        shell: pwsh
-        run: |
-          # Найти i686-w64-mingw32-g++ после установки MSYS2
-          $mingwExe = Get-Command i686-w64-mingw32-g++ -ErrorAction SilentlyContinue
-          if (-not $mingwExe) {
-            $candidates = @(
-              "C:\msys64\mingw32\bin\i686-w64-mingw32-g++.exe",
-              "C:\tools\msys64\mingw32\bin\i686-w64-mingw32-g++.exe",
-              "C:\msys64\ucrt64\bin\i686-w64-mingw32-g++.exe",
-              "C:\tools\msys64\ucrt64\bin\i686-w64-mingw32-g++.exe"
-            )
-            foreach ($c in $candidates) {
-              if (Test-Path $c) {
-                $mingwExe = $c
-                break
-              }
-            }
-          }
-          if ($mingwExe) {
-            $dir = Split-Path $mingwExe -Parent
-            echo "$dir" >> $env:GITHUB_PATH
-            Write-Host "Added $dir to PATH"
-          } else {
-            Write-Error "i686-w64-mingw32-g++ not found after MSYS2 setup"
-            exit 1
-          }
+            mingw-w64-i686-python
 
       - name: Verify compiler
-        shell: pwsh
+        shell: msys2 {0}
         run: |
           i686-w64-mingw32-g++ --version
           make --version
 
       - name: Build (Makefile)
-        shell: pwsh
+        shell: msys2 {0}
         run: |
           make
 
       - name: PE subsystem check (XP SP3)
-        shell: pwsh
+        shell: msys2 {0}
         run: |
           python scripts/check_xp_compat.py opcda_modbus.exe
 
       - name: Offline tests
-        shell: pwsh
+        shell: msys2 {0}
         run: |
           python tests/test_csv.py
           python tests/test_above_max.py
