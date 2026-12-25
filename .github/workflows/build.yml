@@ -14,19 +14,21 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
       - name: Setup MSYS2 MinGW-w64 i686
         uses: msys2/setup-msys2@v2
         with:
           msystem: mingw32
+          update: true
+          suppress-deprecation-warnings: msystem-mingw32
           install: >-
             mingw-w64-i686-gcc
-            mingw-w64-i686-gcc-libs
-            mingw-w64-i686-make
-            mingw-w64-i686-crt
-            mingw-w64-i686-headers
-            mingw-w64-i686-winpthreads
             mingw-w64-i686-binutils
-            python
+            make
 
       - name: Verify compiler
         run: |
