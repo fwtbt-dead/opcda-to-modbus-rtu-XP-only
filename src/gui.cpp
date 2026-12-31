@@ -587,40 +587,95 @@ static void OnSaveConfig() {
     AppendLog("Config saved: " + g_cfgPath);
 }
 
+static bool IsRunningAsAdmin() {
+    BOOL isAdmin = FALSE;
+    HANDLE hToken = NULL;
+    if (OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &hToken)) {
+        SID_IDENTIFIER_AUTHORITY ntAuth = SECURITY_NT_AUTHORITY;
+        PSID adminGroup = NULL;
+        if (AllocateAndInitializeSid(&ntAuth, 2, SECURITY_BUILTIN_DOMAIN_RID,
+                DOMAIN_ALIAS_RID_ADMINS, 0, 0, 0, 0, 0, 0, &adminGroup)) {
+            CheckTokenMembership(hToken, adminGroup, &isAdmin);
+            FreeSid(adminGroup);
+        }
+        CloseHandle(hToken);
+    }
+    return isAdmin == TRUE;
+}
+
 static void OnInstallService() {
+    AppendLog("Install service requested. Config: " + g_cfgPath);
+    if (!IsRunningAsAdmin()) {
+        AppendLog("Install service failed: not running as Administrator (ERROR_ACCESS_DENIED).");
+        MessageBoxA(g_hwnd, "Administrator rights required to install the service.",
+            "opcda-to-modbus-rtu-XP-only", MB_OK | MB_ICONERROR);
+        return;
+    }
     CollectConfigFromControls(g_cfg);
     std::string err = g_cfg.validate();
     if (!err.empty()) {
         AppendLog("Cannot install: " + err);
+        MessageBoxA(g_hwnd, err.c_str(), "opcda-to-modbus-rtu-XP-only", MB_OK | MB_ICONERROR);
         return;
     }
     if (!g_cfg.save(g_cfgPath)) {
         AppendLog("Failed to save config: " + g_cfgPath);
         return;
     }
-    if (InstallService(g_cfgPath)) AppendLog("Service installed successfully.");
-    else AppendLog("Service installation failed. See log.");
+    if (InstallService(g_cfgPath)) {
+        AppendLog("Service installed successfully.");
+        MessageBoxA(g_hwnd, "Service installed successfully.", "opcda-to-modbus-rtu-XP-only", MB_OK | MB_ICONINFORMATION);
+    } else {
+        DWORD e = GetLastError();
+        AppendLog("Service installation failed. GetLastError=" + Itos((int)e));
+        MessageBoxA(g_hwnd, "Service installation failed. See log.", "opcda-to-modbus-rtu-XP-only", MB_OK | MB_ICONERROR);
+    }
 }
 
 static void OnStartService() {
+    AppendLog("Start service requested. Config: " + g_cfgPath);
     CollectConfigFromControls(g_cfg);
-    if (StartServiceCmd()) AppendLog("Service start command completed.");
-    else AppendLog("Service start command failed. See log.");
+    if (StartServiceCmd()) {
+        AppendLog("Service start command completed.");
+        MessageBoxA(g_hwnd, "Service start command completed.", "opcda-to-modbus-rtu-XP-only", MB_OK | MB_ICONINFORMATION);
+    } else {
+        AppendLog("Service start command failed. GetLastError=" + Itos((int)GetLastError()));
+        MessageBoxA(g_hwnd, "Service start command failed. See log.", "opcda-to-modbus-rtu-XP-only", MB_OK | MB_ICONERROR);
+    }
 }
 
 static void OnStopService() {
+    AppendLog("Stop service requested. Config: " + g_cfgPath);
     CollectConfigFromControls(g_cfg);
-    if (StopServiceCmd()) AppendLog("Service stop command completed.");
-    else AppendLog("Service stop command failed. See log.");
+    if (StopServiceCmd()) {
+        AppendLog("Service stop command completed.");
+        MessageBoxA(g_hwnd, "Service stop command completed.", "opcda-to-modbus-rtu-XP-only", MB_OK | MB_ICONINFORMATION);
+    } else {
+        AppendLog("Service stop command failed. GetLastError=" + Itos((int)GetLastError()));
+        MessageBoxA(g_hwnd, "Service stop command failed. See log.", "opcda-to-modbus-rtu-XP-only", MB_OK | MB_ICONERROR);
+    }
 }
 
 static void OnUninstallService() {
+    AppendLog("Uninstall service requested. Config: " + g_cfgPath);
+    if (!IsRunningAsAdmin()) {
+        AppendLog("Uninstall service failed: not running as Administrator.");
+        MessageBoxA(g_hwnd, "Administrator rights required to uninstall the service.",
+            "opcda-to-modbus-rtu-XP-only", MB_OK | MB_ICONERROR);
+        return;
+    }
     CollectConfigFromControls(g_cfg);
-    if (UninstallService()) AppendLog("Service uninstall command completed.");
-    else AppendLog("Service uninstall command failed. See log.");
+    if (UninstallService()) {
+        AppendLog("Service uninstall command completed.");
+        MessageBoxA(g_hwnd, "Service uninstall command completed.", "opcda-to-modbus-rtu-XP-only", MB_OK | MB_ICONINFORMATION);
+    } else {
+        AppendLog("Service uninstall command failed. GetLastError=" + Itos((int)GetLastError()));
+        MessageBoxA(g_hwnd, "Service uninstall command failed. See log.", "opcda-to-modbus-rtu-XP-only", MB_OK | MB_ICONERROR);
+    }
 }
 
 static void OnStatusService() {
+    AppendLog("Status service requested. Config: " + g_cfgPath);
     CollectConfigFromControls(g_cfg);
     std::string state;
     if (GetServiceStateText(state)) {
@@ -628,8 +683,10 @@ static void OnStatusService() {
         char buf[128];
         sprintf(buf, "Service: %s", state.c_str());
         SetWindowTextA(g_hCounter, buf);
+        MessageBoxA(g_hwnd, state.c_str(), "Service status", MB_OK | MB_ICONINFORMATION);
     } else {
         AppendLog("Service not installed or not accessible.");
+        MessageBoxA(g_hwnd, "Service not installed or not accessible.", "opcda-to-modbus-rtu-XP-only", MB_OK | MB_ICONERROR);
     }
 }
 
