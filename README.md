@@ -2,6 +2,8 @@
 
 Мост OPC DA → Modbus RTU Slave для Windows XP SP3.
 
+Версия: 0.3.2.
+
 Локальный OPC DA клиент (COM STA в отдельном потоке) читает теги с OPC-сервера
 и отдаёт их через Modbus RTU Slave на COM-порту. Поддерживает карту регистров
 в CSV с типами `BOOL`, `16-bit`, `32-bit`, `FLOAT`, флагами `readonly`,
@@ -35,7 +37,7 @@
 ## Быстрый старт
 
 ### Скачать готовый бинарник
-1. Скачайте `opcda_modbus.exe` из [GitHub Releases](https://github.com/fwtbt-dead/opcda-to-modbus-rtu-XP-only/releases/tag/v0.3.1)
+1. Скачайте `opcda_modbus.exe` из [GitHub Releases](https://github.com/fwtbt-dead/opcda-to-modbus-rtu-XP-only/releases/tag/v0.3.2)
    или из артефакта CI (`opcda-modbus-xp`).
 2. Поместите в чистую папку. Бинарник **автономный** — не требует сторонних DLL.
 3. Запустите `opcda_modbus.exe`.
@@ -46,9 +48,11 @@
 `opcda_modbus.ini` рядом с `.exe`, если файла нет, и загружает настройки/карту тегов.
 
 Возможности GUI:
-- OPC DA ProgID (поле + «List servers» из известных ProgID реестра), COM-порт
-  (список из `HARDWARE\DEVICEMAP\SERIALCOMM`), baud/data/stop/parity, Slave ID,
-  интервал опроса.
+- OPC DA ProgID: выпадающий список с возможностью ручного ввода; «List servers»
+  добавляет все найденные ProgID (OPCEnum DA 2.0/3.0, ICatInformation, реестр),
+  выбор элемента подставляет ProgID в поле и конфиг (выбранный ProgID пишется в лог
+  при сохранении конфига/установке службы). COM-порт (список из
+  `HARDWARE\DEVICEMAP\SERIALCOMM`), baud/data/stop/parity, Slave ID, интервал опроса.
 - **Test connection**: проверяет, что OPC ProgID регистрируется и создаётся COM-объект,
   и что COM-порт открывается с заданными настройками (`SetCommState`). Результат
   пишется в лог и статусную строку.
