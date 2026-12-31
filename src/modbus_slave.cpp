@@ -133,6 +133,11 @@ void ModbusSlave::handleRequest(const unsigned char* req, int len) {
             unsigned short c=crc16(resp,3); resp[3]=c>>8; resp[4]=c&0xFF;
             writeFrame(resp,5); counters_.faults++; return;
         }
+        if (addr != eptr->address) {
+            unsigned char resp[5]; resp[0]=req[0]; resp[1]=fc|0x80; resp[2]=0x02;
+            unsigned short c=crc16(resp,3); resp[3]=c>>8; resp[4]=c&0xFF;
+            writeFrame(resp,5); counters_.faults++; return;
+        }
         if (eptr->type == RT_32 || eptr->type == RT_FLOAT) {
             // cannot write single register to multi-register type
             unsigned char resp[5]; resp[0]=req[0]; resp[1]=fc|0x80; resp[2]=0x03;

@@ -13,22 +13,26 @@ OpcClient::~OpcClient() {
 }
 
 bool OpcClient::connect(const std::string& progId, std::string& err) {
+    err.clear();
+    if (progId.empty()) { err = "OPC ProgID is empty"; return false; }
     // Placeholder: real implementation uses CLSIDFromProgID + CoCreateInstance
     progId_ = progId;
     connected_ = true;
     return true;
 }
 
-void OpcClient::disconnect() {
-    connected_ = false;
-}
-
 bool OpcClient::addTag(const std::string& itemId, const std::string& opcItem, std::string& err) {
+    err.clear();
+    if (itemId.empty() || opcItem.empty()) { err = "tag item id / opc item must not be empty"; return false; }
     EnterCriticalSection(&cs_);
     OpcTag t; t.itemId = itemId; t.opcItem = opcItem;
     tags_.push_back(t);
     LeaveCriticalSection(&cs_);
     return true;
+}
+
+void OpcClient::disconnect() {
+    connected_ = false;
 }
 
 void OpcClient::removeTag(const std::string& opcItem) {
