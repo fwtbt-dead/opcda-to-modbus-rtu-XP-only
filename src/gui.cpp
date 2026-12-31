@@ -13,6 +13,8 @@
 #include "service.h"
 #include "gui.h"
 #include "register_map.h"
+#include "opc_browser.h"
+#include "tag_automap.h"
 
 // OPC DA server discovery via OPCEnum (XP-compatible, C++98)
 // {13486D51-4821-11D2-A494-3CB306C10000}
@@ -92,6 +94,7 @@ struct ICatInformation : public IUnknown {
 enum {
     IDC_OPC_PROGID_EDIT = 1001,
     IDC_LIST_SERVERS_BTN,
+    IDC_BROWSE_TAGS_BTN,
     IDC_COM_PORT_COMBO,
     IDC_BAUD_EDIT,
     IDC_DATABITS_EDIT,
@@ -119,7 +122,9 @@ static HINSTANCE g_hInst = NULL;
 static std::string g_cfgPath;
 static AppConfig g_cfg;
 
-static HWND g_hOpcCombo = NULL, g_hListBtn = NULL;
+static HWND g_hOpcCombo = NULL, g_hListBtn = NULL, g_hBrowseTagsBtn = NULL;
+static volatile LONG g_browseRunning = 0;
+#define WM_APP_BROWSE_TAGS_DONE (WM_APP + 1)
 static HWND g_hComCombo = NULL, g_hBaudEdit = NULL, g_hDataEdit = NULL;
 static HWND g_hStopEdit = NULL, g_hParityCombo = NULL, g_hSlaveEdit = NULL, g_hPollEdit = NULL;
 static HWND g_hTestBtn = NULL, g_hTagList = NULL, g_hTagAdd = NULL, g_hTagRemove = NULL;
@@ -1005,10 +1010,17 @@ static bool ShowAddTagDialog(TagMapping& out) {
     UpdateWindow(dlg);
 
     MSG msg;
-    while (GetMessage(&msg, NULL, 0, 0) > 0) {
+    memset(&msg, 0, sizeof(msg));
+    while (IsWindow(dlg)) {
+        BOOL r = GetMessage(&msg, NULL, 0, 0);
+        if (r <= 0) {
+            if (r == 0) PostQuitMessage((int)msg.wParam);
+            break;
+        }
         TranslateMessage(&msg);
         DispatchMessage(&msg);
     }
+    if (IsWindow(dlg)) DestroyWindow(dlg);
 
     EnableWindow(g_hwnd, TRUE);
     SetForegroundWindow(g_hwnd);
@@ -1397,6 +1409,610 @@ static void ApplyConfigToControls(const AppConfig& cfg) {
     UpdateCounter(cfg);
 }
 
+// ---------------------------------------------------------------------------
+// Browse tags (worker thread + selection dialog + auto-map preview)
+// ---------------------------------------------------------------------------
+
+struct BrowseThreadData {
+    HWND hwnd;
+    std::string progId;
+};
+
+static DWORD WINAPI BrowseTagsThreadProc(LPVOID param) {
+    BrowseThreadData* data = (BrowseThreadData*)param;
+    OpcBrowseResult* res = new OpcBrowseResult();
+    res->progId = data->progId;
+    BrowseOpcServerTags(data->progId, *res);
+    if (!PostMessageA(data->hwnd, WM_APP_BROWSE_TAGS_DONE, 0, (LPARAM)res)) {
+        delete res;
+    }
+    delete data;
+    return 0;
+}
+
+static void OnBrowseTags() {
+    if (!g_hwnd) return;
+    if (InterlockedCompareExchange(&g_browseRunning, 1, 0) != 0) return;
+
+    CollectConfigFromControls(g_cfg);
+    std::string progId = GetOpcComboText();
+    if (progId.empty()) {
+        InterlockedExchange(&g_browseRunning, 0);
+        AppendLog("Browse tags failed: OPC ProgID is empty; HRESULT=0x00000000");
+        MessageBoxA(g_hwnd, "OPC DA Server ProgID is empty. Select or enter a server first.",
+            "opcda-to-modbus-rtu-XP-only", MB_OK | MB_ICONINFORMATION);
+        return;
+    }
+
+    EnableWindow(g_hBrowseTagsBtn, FALSE);
+    if (g_hCounter) SetWindowTextA(g_hCounter, "Browsing OPC tags...");
+    AppendLog("Browse tags requested: server " + progId);
+
+    BrowseThreadData* data = new BrowseThreadData();
+    data->hwnd = g_hwnd;
+    data->progId = progId;
+    DWORD tid = 0;
+    HANDLE hThread = CreateThread(NULL, 0, BrowseTagsThreadProc, data, 0, &tid);
+    if (!hThread) {
+        delete data;
+        InterlockedExchange(&g_browseRunning, 0);
+        EnableWindow(g_hBrowseTagsBtn, TRUE);
+        UpdateCounter(g_cfg);
+        AppendLog("Browse tags failed: CreateThread failed");
+        MessageBoxA(g_hwnd, "Browse tags failed: cannot create worker thread.",
+            "opcda-to-modbus-rtu-XP-only", MB_OK | MB_ICONERROR);
+        return;
+    }
+    CloseHandle(hThread);
+}
+
+static std::string ToLowerAscii(const std::string& s) {
+    std::string out = s;
+    for (size_t i = 0; i < out.size(); ++i) {
+        if (out[i] >= 'A' && out[i] <= 'Z') out[i] = (char)(out[i] - 'A' + 'a');
+    }
+    return out;
+}
+
+static bool ContainsNoCase(const std::string& haystack, const std::string& lowerNeedle) {
+    if (lowerNeedle.empty()) return true;
+    return ToLowerAscii(haystack).find(lowerNeedle) != std::string::npos;
+}
+
+static std::string BrowseTagName(const AutoMapTag& t) {
+    return t.name.empty() ? t.itemId : t.name;
+}
+
+static std::string BrowseTagMappedType(unsigned short vt) {
+    std::string type, reason;
+    int span = 0;
+    if (VartypeToMapping(vt, type, span, reason)) return type;
+    return "skip";
+}
+
+struct BrowseDialogState {
+    const OpcBrowseResult* result;
+    std::vector<char> checked;
+    std::vector<int> visible;
+    HWND hwnd;
+    HWND list;
+    HWND filter;
+    HWND count;
+    bool rebuilding;
+    bool accepted;
+    std::vector<AutoMapTag> selected;
+
+    BrowseDialogState()
+        : result(NULL), hwnd(NULL), list(NULL), filter(NULL), count(NULL),
+          rebuilding(false), accepted(false) {}
+};
+static BrowseDialogState g_browseDlg;
+
+static void UpdateBrowseCount() {
+    if (!g_browseDlg.count) return;
+    int total = g_browseDlg.result ? (int)g_browseDlg.result->tags.size() : 0;
+    int shown = (int)g_browseDlg.visible.size();
+    int selected = 0;
+    for (size_t i = 0; i < g_browseDlg.checked.size(); ++i) {
+        if (g_browseDlg.checked[i]) selected++;
+    }
+    char buf[128];
+    sprintf(buf, "Shown: %d / %d, selected: %d", shown, total, selected);
+    SetWindowTextA(g_browseDlg.count, buf);
+}
+
+static void SetBrowseListCheck(int row, bool checked) {
+    if (!g_browseDlg.list) return;
+    LVITEM lv;
+    memset(&lv, 0, sizeof(lv));
+    lv.stateMask = LVIS_STATEIMAGEMASK;
+    lv.state = INDEXTOSTATEIMAGEMASK(checked ? 2 : 1);
+    SendMessageA(g_browseDlg.list, LVM_SETITEMSTATE, (WPARAM)row, (LPARAM)&lv);
+}
+
+static bool BrowseTagMatchesFilter(const AutoMapTag& t, const std::string& lowerFilter) {
+    if (lowerFilter.empty()) return true;
+    if (ContainsNoCase(BrowseTagName(t), lowerFilter)) return true;
+    if (ContainsNoCase(t.itemId, lowerFilter)) return true;
+    if (ContainsNoCase(VartypeName(t.vt), lowerFilter)) return true;
+    if (ContainsNoCase(BrowseTagMappedType(t.vt), lowerFilter)) return true;
+    return false;
+}
+
+static void RebuildBrowseList() {
+    if (!g_browseDlg.list || !g_browseDlg.result) return;
+    g_browseDlg.rebuilding = true;
+    SendMessageA(g_browseDlg.list, WM_SETREDRAW, FALSE, 0);
+    SendMessageA(g_browseDlg.list, LVM_DELETEALLITEMS, 0, 0);
+    g_browseDlg.visible.clear();
+
+    char fbuf[256] = {0};
+    if (g_browseDlg.filter) GetWindowTextA(g_browseDlg.filter, fbuf, sizeof(fbuf));
+    std::string lowerFilter = ToLowerAscii(fbuf);
+
+    const std::vector<AutoMapTag>& tags = g_browseDlg.result->tags;
+    for (size_t i = 0; i < tags.size(); ++i) {
+        if (!BrowseTagMatchesFilter(tags[i], lowerFilter)) continue;
+        int row = (int)g_browseDlg.visible.size();
+        g_browseDlg.visible.push_back((int)i);
+        std::string name = BrowseTagName(tags[i]);
+        std::string vtName = VartypeName(tags[i].vt);
+        std::string modType = BrowseTagMappedType(tags[i].vt);
+
+        LVITEM item;
+        memset(&item, 0, sizeof(item));
+        item.mask = LVIF_TEXT | LVIF_PARAM | LVIF_STATE;
+        item.iItem = row;
+        item.iSubItem = 0;
+        item.stateMask = LVIS_STATEIMAGEMASK;
+        item.state = INDEXTOSTATEIMAGEMASK(g_browseDlg.checked[i] ? 2 : 1);
+        item.lParam = (LPARAM)i;
+        item.pszText = (LPSTR)name.c_str();
+        SendMessageA(g_browseDlg.list, LVM_INSERTITEM, 0, (LPARAM)&item);
+
+        item.mask = LVIF_TEXT;
+        item.iSubItem = 1;
+        item.pszText = (LPSTR)vtName.c_str();
+        SendMessageA(g_browseDlg.list, LVM_SETITEM, 0, (LPARAM)&item);
+        item.iSubItem = 2;
+        item.pszText = (LPSTR)modType.c_str();
+        SendMessageA(g_browseDlg.list, LVM_SETITEM, 0, (LPARAM)&item);
+        item.iSubItem = 3;
+        item.pszText = (LPSTR)tags[i].itemId.c_str();
+        SendMessageA(g_browseDlg.list, LVM_SETITEM, 0, (LPARAM)&item);
+    }
+
+    SendMessageA(g_browseDlg.list, WM_SETREDRAW, TRUE, 0);
+    InvalidateRect(g_browseDlg.list, NULL, TRUE);
+    g_browseDlg.rebuilding = false;
+    UpdateBrowseCount();
+}
+
+static void SetVisibleBrowseChecked(bool checked) {
+    g_browseDlg.rebuilding = true;
+    for (size_t row = 0; row < g_browseDlg.visible.size(); ++row) {
+        int master = g_browseDlg.visible[row];
+        if (master < 0 || master >= (int)g_browseDlg.checked.size()) continue;
+        g_browseDlg.checked[master] = checked ? 1 : 0;
+        SetBrowseListCheck((int)row, checked);
+    }
+    g_browseDlg.rebuilding = false;
+    UpdateBrowseCount();
+}
+
+static LRESULT CALLBACK BrowseTagsDialogProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    switch (msg) {
+        case WM_CREATE: {
+            g_browseDlg.hwnd = hwnd;
+            CreateWindowExA(0, "STATIC", "Filter:", WS_CHILD | WS_VISIBLE | SS_LEFT,
+                10, 14, 44, 20, hwnd, NULL, g_hInst, NULL);
+            g_browseDlg.filter = CreateWindowExA(0, "EDIT", "", WS_CHILD | WS_VISIBLE |
+                WS_BORDER | ES_AUTOHSCROLL, 55, 10, 440, 24, hwnd, (HMENU)4001, g_hInst, NULL);
+            CreateWindowExA(0, "BUTTON", "Select all", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
+                505, 8, 100, 26, hwnd, (HMENU)4002, g_hInst, NULL);
+            CreateWindowExA(0, "BUTTON", "Clear", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
+                615, 8, 80, 26, hwnd, (HMENU)4003, g_hInst, NULL);
+
+            g_browseDlg.list = CreateWindowExA(WS_EX_CLIENTEDGE, "SysListView32", "",
+                WS_CHILD | WS_VISIBLE | LVS_REPORT | LVS_SHOWSELALWAYS,
+                10, 44, 740, 430, hwnd, (HMENU)4004, g_hInst, NULL);
+            SendMessageA(g_browseDlg.list, LVM_SETEXTENDEDLISTVIEWSTYLE,
+                LVS_EX_CHECKBOXES | LVS_EX_FULLROWSELECT,
+                LVS_EX_CHECKBOXES | LVS_EX_FULLROWSELECT);
+
+            LVCOLUMN col;
+            memset(&col, 0, sizeof(col));
+            col.mask = LVCF_TEXT | LVCF_WIDTH | LVCF_SUBITEM;
+            col.cx = 200; col.pszText = (LPSTR)"Tag"; col.iSubItem = 0;
+            SendMessageA(g_browseDlg.list, LVM_INSERTCOLUMN, 0, (LPARAM)&col);
+            col.cx = 120; col.pszText = (LPSTR)"OPC datatype"; col.iSubItem = 1;
+            SendMessageA(g_browseDlg.list, LVM_INSERTCOLUMN, 1, (LPARAM)&col);
+            col.cx = 90; col.pszText = (LPSTR)"Modbus type"; col.iSubItem = 2;
+            SendMessageA(g_browseDlg.list, LVM_INSERTCOLUMN, 2, (LPARAM)&col);
+            col.cx = 300; col.pszText = (LPSTR)"Item ID"; col.iSubItem = 3;
+            SendMessageA(g_browseDlg.list, LVM_INSERTCOLUMN, 3, (LPARAM)&col);
+
+            CreateWindowExA(0, "STATIC",
+                "Checked tags are auto-mapped first-fit into free Modbus registers.",
+                WS_CHILD | WS_VISIBLE | SS_LEFT, 10, 484, 450, 20, hwnd, NULL, g_hInst, NULL);
+            g_browseDlg.count = CreateWindowExA(0, "STATIC", "", WS_CHILD | WS_VISIBLE | SS_RIGHT,
+                470, 484, 280, 20, hwnd, (HMENU)4007, g_hInst, NULL);
+            CreateWindowExA(0, "BUTTON", "OK", WS_CHILD | WS_VISIBLE | BS_DEFPUSHBUTTON,
+                540, 514, 90, 28, hwnd, (HMENU)4005, g_hInst, NULL);
+            CreateWindowExA(0, "BUTTON", "Cancel", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
+                640, 514, 100, 28, hwnd, (HMENU)4006, g_hInst, NULL);
+
+            RebuildBrowseList();
+            return 0;
+        }
+        case WM_SIZE:
+            return 0;
+        case WM_COMMAND:
+            if (LOWORD(wp) == 4001 && HIWORD(wp) == EN_CHANGE) {
+                RebuildBrowseList();
+                return 0;
+            }
+            if (LOWORD(wp) == 4002) { SetVisibleBrowseChecked(true); return 0; }
+            if (LOWORD(wp) == 4003) { SetVisibleBrowseChecked(false); return 0; }
+            if (LOWORD(wp) == 4005) { // OK
+                g_browseDlg.selected.clear();
+                if (g_browseDlg.result) {
+                    for (size_t i = 0; i < g_browseDlg.result->tags.size(); ++i) {
+                        if (i < g_browseDlg.checked.size() && g_browseDlg.checked[i]) {
+                            g_browseDlg.selected.push_back(g_browseDlg.result->tags[i]);
+                        }
+                    }
+                }
+                if (g_browseDlg.selected.empty()) {
+                    MessageBoxA(hwnd, "Select at least one tag (checkbox or Select all).",
+                        "Browse tags", MB_OK | MB_ICONINFORMATION);
+                    return 0;
+                }
+                g_browseDlg.accepted = true;
+                DestroyWindow(hwnd);
+                return 0;
+            }
+            if (LOWORD(wp) == 4006) { // Cancel
+                g_browseDlg.accepted = false;
+                DestroyWindow(hwnd);
+                return 0;
+            }
+            return 0;
+        case WM_NOTIFY: {
+            NMHDR* hdr = (NMHDR*)lp;
+            if (hdr && hdr->idFrom == 4004 && hdr->code == LVN_ITEMCHANGED) {
+                NMLISTVIEW* nv = (NMLISTVIEW*)lp;
+                if (!g_browseDlg.rebuilding && (nv->uChanged & LVIF_STATE) && nv->iItem >= 0) {
+                    unsigned int newImg = ((unsigned int)nv->uNewState & LVIS_STATEIMAGEMASK) >> 12;
+                    unsigned int oldImg = ((unsigned int)nv->uOldState & LVIS_STATEIMAGEMASK) >> 12;
+                    if (newImg != oldImg && (newImg == 1 || newImg == 2)) {
+                        LVITEM lv;
+                        memset(&lv, 0, sizeof(lv));
+                        lv.mask = LVIF_PARAM;
+                        lv.iItem = nv->iItem;
+                        if (SendMessageA(g_browseDlg.list, LVM_GETITEM, 0, (LPARAM)&lv)) {
+                            int idx = (int)lv.lParam;
+                            if (idx >= 0 && idx < (int)g_browseDlg.checked.size()) {
+                                g_browseDlg.checked[idx] = (newImg == 2) ? 1 : 0;
+                                UpdateBrowseCount();
+                            }
+                        }
+                    }
+                }
+                return 0;
+            }
+            return 0;
+        }
+        case WM_CLOSE:
+            g_browseDlg.accepted = false;
+            DestroyWindow(hwnd);
+            return 0;
+        default:
+            break;
+    }
+    return DefWindowProcA(hwnd, msg, wp, lp);
+}
+
+static bool RegisterBrowseDialogClass() {
+    static bool done = false;
+    if (done) return true;
+    WNDCLASSA wc;
+    memset(&wc, 0, sizeof(wc));
+    wc.lpfnWndProc = BrowseTagsDialogProc;
+    wc.hInstance = g_hInst;
+    wc.lpszClassName = "OpcModbusBrowseTagsDialog";
+    wc.hbrBackground = (HBRUSH)(COLOR_WINDOW + 1);
+    wc.hCursor = LoadCursorA(NULL, IDC_ARROW);
+    done = (RegisterClassA(&wc) != 0);
+    return done;
+}
+
+static bool ShowBrowseTagsDialog(const OpcBrowseResult& res, std::vector<AutoMapTag>& selected) {
+    if (!RegisterBrowseDialogClass()) return false;
+    g_browseDlg.result = &res;
+    g_browseDlg.checked.assign(res.tags.size(), 0);
+    g_browseDlg.visible.clear();
+    g_browseDlg.selected.clear();
+    g_browseDlg.hwnd = NULL;
+    g_browseDlg.list = NULL;
+    g_browseDlg.filter = NULL;
+    g_browseDlg.count = NULL;
+    g_browseDlg.rebuilding = false;
+    g_browseDlg.accepted = false;
+
+    EnableWindow(g_hwnd, FALSE);
+    std::string title = "Browse tags - " + res.progId;
+    HWND dlg = CreateWindowExA(0, "OpcModbusBrowseTagsDialog", title.c_str(),
+        WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX,
+        CW_USEDEFAULT, CW_USEDEFAULT, 780, 600, g_hwnd, NULL, g_hInst, NULL);
+    if (!dlg) {
+        EnableWindow(g_hwnd, TRUE);
+        g_browseDlg.result = NULL;
+        return false;
+    }
+    ShowWindow(dlg, SW_SHOW);
+    UpdateWindow(dlg);
+
+    MSG msg;
+    memset(&msg, 0, sizeof(msg));
+    while (IsWindow(dlg)) {
+        BOOL r = GetMessage(&msg, NULL, 0, 0);
+        if (r <= 0) {
+            if (r == 0) PostQuitMessage((int)msg.wParam);
+            break;
+        }
+        TranslateMessage(&msg);
+        DispatchMessage(&msg);
+    }
+    if (IsWindow(dlg)) DestroyWindow(dlg);
+
+    EnableWindow(g_hwnd, TRUE);
+    SetForegroundWindow(g_hwnd);
+    if (g_browseDlg.accepted) selected = g_browseDlg.selected;
+    g_browseDlg.result = NULL;
+    g_browseDlg.hwnd = NULL;
+    g_browseDlg.list = NULL;
+    g_browseDlg.filter = NULL;
+    g_browseDlg.count = NULL;
+    return g_browseDlg.accepted;
+}
+
+// Auto-map preview dialog.
+struct PreviewDialogState {
+    const AutoMapResult* result;
+    bool apply;
+
+    PreviewDialogState() : result(NULL), apply(false) {}
+};
+static PreviewDialogState g_previewDlg;
+
+static LRESULT CALLBACK AutoMapPreviewProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    switch (msg) {
+        case WM_CREATE: {
+            const AutoMapResult* r = g_previewDlg.result;
+            int added = r ? (int)r->additions.size() : 0;
+            int skipped = r ? r->skipped : 0;
+            char title[160];
+            sprintf(title, "Proposed Modbus mapping: %d tag(s) to add, %d skipped", added, skipped);
+            CreateWindowExA(0, "STATIC", title, WS_CHILD | WS_VISIBLE | SS_LEFT,
+                10, 10, 600, 20, hwnd, NULL, g_hInst, NULL);
+
+            HWND list = CreateWindowExA(WS_EX_CLIENTEDGE, "SysListView32", "",
+                WS_CHILD | WS_VISIBLE | LVS_REPORT | LVS_SHOWSELALWAYS,
+                10, 34, 600, 220, hwnd, (HMENU)4103, g_hInst, NULL);
+            SendMessageA(list, LVM_SETEXTENDEDLISTVIEWSTYLE,
+                LVS_EX_FULLROWSELECT, LVS_EX_FULLROWSELECT);
+            LVCOLUMN col;
+            memset(&col, 0, sizeof(col));
+            col.mask = LVCF_TEXT | LVCF_WIDTH | LVCF_SUBITEM;
+            col.cx = 70; col.pszText = (LPSTR)"Address"; col.iSubItem = 0;
+            SendMessageA(list, LVM_INSERTCOLUMN, 0, (LPARAM)&col);
+            col.cx = 85; col.pszText = (LPSTR)"Type"; col.iSubItem = 1;
+            SendMessageA(list, LVM_INSERTCOLUMN, 1, (LPARAM)&col);
+            col.cx = 220; col.pszText = (LPSTR)"OPC Item"; col.iSubItem = 2;
+            SendMessageA(list, LVM_INSERTCOLUMN, 2, (LPARAM)&col);
+            col.cx = 205; col.pszText = (LPSTR)"Description"; col.iSubItem = 3;
+            SendMessageA(list, LVM_INSERTCOLUMN, 3, (LPARAM)&col);
+
+            if (r) {
+                for (size_t i = 0; i < r->additions.size(); ++i) {
+                    const TagMapping& t = r->additions[i];
+                    char addr[32];
+                    sprintf(addr, "%d", t.address);
+                    LVITEM item;
+                    memset(&item, 0, sizeof(item));
+                    item.mask = LVIF_TEXT;
+                    item.iItem = (int)i;
+                    item.iSubItem = 0;
+                    item.pszText = addr;
+                    SendMessageA(list, LVM_INSERTITEM, 0, (LPARAM)&item);
+                    item.mask = LVIF_TEXT;
+                    item.iSubItem = 1; item.pszText = (LPSTR)t.type.c_str();
+                    SendMessageA(list, LVM_SETITEM, 0, (LPARAM)&item);
+                    item.iSubItem = 2; item.pszText = (LPSTR)t.opc_item.c_str();
+                    SendMessageA(list, LVM_SETITEM, 0, (LPARAM)&item);
+                    item.iSubItem = 3; item.pszText = (LPSTR)t.description.c_str();
+                    SendMessageA(list, LVM_SETITEM, 0, (LPARAM)&item);
+                }
+            }
+
+            CreateWindowExA(0, "STATIC",
+                "Word order for 32-bit/FLOAT: base address = low 16-bit word, base+1 = high 16-bit word.",
+                WS_CHILD | WS_VISIBLE | SS_LEFT, 10, 262, 600, 20, hwnd, NULL, g_hInst, NULL);
+            CreateWindowExA(0, "STATIC", "Skipped tags / warnings:", WS_CHILD | WS_VISIBLE | SS_LEFT,
+                10, 288, 300, 18, hwnd, NULL, g_hInst, NULL);
+
+            std::string warnText;
+            if (r) {
+                for (size_t i = 0; i < r->warnings.size(); ++i) {
+                    if (!warnText.empty()) warnText += "\r\n";
+                    warnText += r->warnings[i];
+                }
+            }
+            if (warnText.empty()) warnText = "No skipped tags.";
+            HWND warn = CreateWindowExA(WS_EX_CLIENTEDGE, "EDIT", warnText.c_str(),
+                WS_CHILD | WS_VISIBLE | WS_VSCROLL | ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL,
+                10, 308, 600, 110, hwnd, (HMENU)4104, g_hInst, NULL);
+            SendMessageA(warn, EM_SETSEL, 0, 0);
+
+            CreateWindowExA(0, "BUTTON", added > 0 ? "Apply" : "Close",
+                WS_CHILD | WS_VISIBLE | BS_DEFPUSHBUTTON,
+                430, 438, 85, 28, hwnd, (HMENU)4101, g_hInst, NULL);
+            CreateWindowExA(0, "BUTTON", "Cancel", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
+                525, 438, 85, 28, hwnd, (HMENU)4102, g_hInst, NULL);
+            return 0;
+        }
+        case WM_COMMAND:
+            if (LOWORD(wp) == 4101) {
+                g_previewDlg.apply = (g_previewDlg.result && !g_previewDlg.result->additions.empty());
+                DestroyWindow(hwnd);
+                return 0;
+            }
+            if (LOWORD(wp) == 4102) {
+                g_previewDlg.apply = false;
+                DestroyWindow(hwnd);
+                return 0;
+            }
+            return 0;
+        case WM_CLOSE:
+            g_previewDlg.apply = false;
+            DestroyWindow(hwnd);
+            return 0;
+        default:
+            break;
+    }
+    return DefWindowProcA(hwnd, msg, wp, lp);
+}
+
+static bool RegisterAutoMapPreviewClass() {
+    static bool done = false;
+    if (done) return true;
+    WNDCLASSA wc;
+    memset(&wc, 0, sizeof(wc));
+    wc.lpfnWndProc = AutoMapPreviewProc;
+    wc.hInstance = g_hInst;
+    wc.lpszClassName = "OpcModbusAutoMapPreview";
+    wc.hbrBackground = (HBRUSH)(COLOR_WINDOW + 1);
+    wc.hCursor = LoadCursorA(NULL, IDC_ARROW);
+    done = (RegisterClassA(&wc) != 0);
+    return done;
+}
+
+static bool ShowAutoMapPreview(const AutoMapResult& res) {
+    if (!RegisterAutoMapPreviewClass()) return false;
+    g_previewDlg.result = &res;
+    g_previewDlg.apply = false;
+    EnableWindow(g_hwnd, FALSE);
+    HWND dlg = CreateWindowExA(0, "OpcModbusAutoMapPreview", "Auto-map preview",
+        WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX,
+        CW_USEDEFAULT, CW_USEDEFAULT, 640, 520, g_hwnd, NULL, g_hInst, NULL);
+    if (!dlg) {
+        EnableWindow(g_hwnd, TRUE);
+        g_previewDlg.result = NULL;
+        return false;
+    }
+    ShowWindow(dlg, SW_SHOW);
+    UpdateWindow(dlg);
+
+    MSG msg;
+    memset(&msg, 0, sizeof(msg));
+    while (IsWindow(dlg)) {
+        BOOL r = GetMessage(&msg, NULL, 0, 0);
+        if (r <= 0) {
+            if (r == 0) PostQuitMessage((int)msg.wParam);
+            break;
+        }
+        TranslateMessage(&msg);
+        DispatchMessage(&msg);
+    }
+    if (IsWindow(dlg)) DestroyWindow(dlg);
+
+    EnableWindow(g_hwnd, TRUE);
+    SetForegroundWindow(g_hwnd);
+    bool apply = g_previewDlg.apply;
+    g_previewDlg.result = NULL;
+    return apply;
+}
+
+static void HandleBrowseResult(const OpcBrowseResult& res) {
+    std::string progId = res.progId;
+    if (!res.error.empty() || res.tags.empty()) {
+        std::string err = res.error.empty() ? "No tags found on OPC server" : res.error;
+        unsigned long hr = res.error.empty() ? 0 : res.hr;
+        char hrbuf[32];
+        sprintf(hrbuf, "0x%08lX", hr);
+        AppendLog("Browse tags failed: server " + progId + ": " + err + "; HRESULT=" + hrbuf);
+        for (size_t i = 0; i < res.notes.size(); ++i) {
+            AppendLog("Browse tags note: " + res.notes[i]);
+        }
+        std::string msg = "Browse tags failed for " + progId + ".\n\n" + err +
+                          "\nHRESULT: " + hrbuf +
+                          "\n\nExisting config and CSV were not changed.";
+        MessageBoxA(g_hwnd, msg.c_str(), "Browse tags", MB_OK | MB_ICONERROR);
+        return;
+    }
+
+    AppendLog("Browse tags: server " + progId + ": " + Itos((int)res.tags.size()) +
+              " tag(s), branches visited=" + Itos(res.branchCount) +
+              ", datatypes resolved=" + Itos(res.typeResolved));
+    if (res.truncated) {
+        AppendLog("Browse tags: tag list truncated at " + Itos((int)res.tags.size()) + " items");
+    }
+    for (size_t i = 0; i < res.notes.size(); ++i) {
+        AppendLog("Browse tags note: " + res.notes[i]);
+    }
+
+    std::vector<AutoMapTag> selected;
+    if (!ShowBrowseTagsDialog(res, selected)) {
+        AppendLog("Browse tags cancelled: no config/CSV changes");
+        return;
+    }
+    if (selected.empty()) return;
+
+    CollectConfigFromControls(g_cfg);
+    AutoMapResult am;
+    std::string aerr;
+    if (!BuildAutoMap(g_cfg.tags, selected, am, aerr)) {
+        AppendLog("Auto-map failed: " + aerr);
+        MessageBoxA(g_hwnd, ("Auto-map failed: " + aerr).c_str(),
+            "Browse tags", MB_OK | MB_ICONERROR);
+        return;
+    }
+
+    bool apply = ShowAutoMapPreview(am);
+    for (size_t i = 0; i < am.notes.size(); ++i) {
+        AppendLog("Auto-map note: " + am.notes[i]);
+    }
+    for (size_t i = 0; i < am.warnings.size(); ++i) {
+        AppendLog("Auto-map warning: " + am.warnings[i]);
+    }
+
+    if (!apply || am.additions.empty()) {
+        if (am.additions.empty()) {
+            AppendLog("Auto-map: server " + progId + ": added 0 tag(s), skipped " +
+                      Itos(am.skipped) + "; no registers changed");
+        } else {
+            AppendLog("Auto-map cancelled: server " + progId + ": added 0 tag(s), skipped " +
+                      Itos(am.skipped) + "; no registers changed");
+        }
+        return;
+    }
+
+    int minAddr = 65536;
+    int maxAddr = -1;
+    for (size_t i = 0; i < am.additions.size(); ++i) {
+        TagMapping t = am.additions[i];
+        AddTagRow(t);
+        g_cfg.tags.push_back(t);
+        int span = MappingTypeSpan(t.type);
+        if (t.address < minAddr) minAddr = t.address;
+        if (t.address + span - 1 > maxAddr) maxAddr = t.address + span - 1;
+    }
+    AppendLog("Auto-map: server " + progId + ": added " + Itos((int)am.additions.size()) +
+              " tag(s), address range " + Itos(minAddr) + "-" + Itos(maxAddr) +
+              " (inclusive), skipped " + Itos(am.skipped));
+}
+
 static void CreateControls(HWND hwnd) {
     g_hwnd = hwnd;
 
@@ -1407,6 +2023,8 @@ static void CreateControls(HWND hwnd) {
         140, 8, 380, 240, hwnd, (HMENU)IDC_OPC_PROGID_EDIT, g_hInst, NULL);
     g_hListBtn = CreateWindowExA(0, "BUTTON", "List servers", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
         540, 8, 140, 26, hwnd, (HMENU)IDC_LIST_SERVERS_BTN, g_hInst, NULL);
+    g_hBrowseTagsBtn = CreateWindowExA(0, "BUTTON", "Browse tags", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
+        690, 8, 140, 26, hwnd, (HMENU)IDC_BROWSE_TAGS_BTN, g_hInst, NULL);
 
     CreateWindowExA(0, "STATIC", "COM port:", WS_CHILD | WS_VISIBLE | SS_LEFT,
         10, 42, 70, 20, hwnd, NULL, g_hInst, NULL);
@@ -1520,6 +2138,17 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             else AppendLog("Service not installed (or not accessible).");
             return 0;
         }
+        case WM_APP_BROWSE_TAGS_DONE: {
+            EnableWindow(g_hBrowseTagsBtn, TRUE);
+            InterlockedExchange(&g_browseRunning, 0);
+            UpdateCounter(g_cfg);
+            OpcBrowseResult* res = (OpcBrowseResult*)lp;
+            if (res) {
+                HandleBrowseResult(*res);
+                delete res;
+            }
+            return 0;
+        }
         case WM_COMMAND: {
             WORD id = LOWORD(wp);
             WORD code = HIWORD(wp);
@@ -1533,6 +2162,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             }
             switch (id) {
                 case IDC_LIST_SERVERS_BTN: PopulateOpcServers(); break;
+                case IDC_BROWSE_TAGS_BTN: OnBrowseTags(); break;
                 case IDC_TEST_CONN_BTN: OnTestConnection(); break;
                 case IDC_TAG_ADD_BTN: OnAddTag(); break;
                 case IDC_TAG_REMOVE_BTN: OnRemoveTag(); break;

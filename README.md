@@ -2,7 +2,7 @@
 
 Мост OPC DA → Modbus RTU Slave для Windows XP SP3.
 
-Версия: 0.3.2.
+Версия: 0.4.0.
 
 Локальный OPC DA клиент (COM STA в отдельном потоке) читает теги с OPC-сервера
 и отдаёт их через Modbus RTU Slave на COM-порту. Поддерживает карту регистров
@@ -17,9 +17,11 @@
 | `CsvParser` | `src/csv_parser.cpp`, `include/csv_parser.h` | Импорт/экспорт карты в CSV (`;`-разделитель) |
 | `ModbusSlave` | `src/modbus_slave.cpp`, `include/modbus_slave.h` | Modbus RTU Slave на COM-порту: FC03/FC04 (чтение), FC06 (запись одного регистра), CRC-16, exception-ответы, счётчики CRC/таймаутов/аварий/записей |
 | `OpcClient` | `src/opc_client.cpp`, `include/opc_client.h` | Локальный OPC DA клиент: COM STA в отдельном потоке, ProgID, browse, подписка с контролем Quality, потокобезопасный буфер (`CRITICAL_SECTION`) |
+| `OpcBrowser` | `src/opc_browser.cpp`, `include/opc_browser.h` | Просмотр тегов OPC DA сервера через `IOPCBrowseServerAddressSpace` (flat/hierarchical), получение типов через `IOPCItemMgt`/`IOPCItemProperties`, аккуратное освобождение COM-ресурсов |
+| `TagAutomap` | `src/tag_automap.cpp`, `include/tag_automap.h` | Автомаппинг выбранных OPC-тегов в свободные регистры Modbus RTU (first-fit, без коллизий, с учётом типов и границ 0–65535) |
 | `Config` | `src/config.cpp`, `include/config.h` | Загрузка/сохранение INI-конфига, валидация параметров |
 | `Service` | `src/service.cpp`, `include/service.h` | Windows Service (SCM): установка/запуск/остановка/удаление |
-| GUI | `src/gui.cpp`, `src/main.cpp` | Win32 GUI: настройка OPC/COM/Parity/Slave ID, таблица тегов (добавить/удалить/загрузить CSV), проверка подключения, установка/запуск/остановка/статус/удаление службы, лог |
+| GUI | `src/gui.cpp`, `src/main.cpp` | Win32 GUI: настройка OPC/COM/Parity/Slave ID, `Browse tags` с фильтром и мультивыбором, предпросмотр автомаппинга, таблица тегов (добавить/удалить/загрузить CSV), проверка подключения, установка/запуск/остановка/статус/удаление службы, лог |
 
 ## Требования
 
@@ -37,7 +39,7 @@
 ## Быстрый старт
 
 ### Скачать готовый бинарник
-1. Скачайте `opcda_modbus.exe` из [GitHub Releases](https://github.com/fwtbt-dead/opcda-to-modbus-rtu-XP-only/releases/tag/v0.3.2)
+1. Скачайте `opcda_modbus.exe` из [GitHub Releases](https://github.com/fwtbt-dead/opcda-to-modbus-rtu-XP-only/releases/tag/v0.4.0)
    или из артефакта CI (`opcda-modbus-xp`).
 2. Поместите в чистую папку. Бинарник **автономный** — не требует сторонних DLL.
 3. Запустите `opcda_modbus.exe`.
@@ -56,6 +58,27 @@
 - **Test connection**: проверяет, что OPC ProgID регистрируется и создаётся COM-объект,
   и что COM-порт открывается с заданными настройками (`SetCommState`). Результат
   пишется в лог и статусную строку.
+- **Browse tags**: подключается к текущему OPC DA серверу в фоновом STA-потоке
+  (кнопка блокируется на время запроса и разблокируется в любом случае). Поддерживаются
+  flat и иерархический namespace (`IOPCBrowseServerAddressSpace`), канонические типы
+  определяются через `IOPCItemMgt` (items добавляются неактивными и сразу удаляются),
+  с запасным вариантом через `IOPCItemProperties`. При ошибке или 0 тегов в
+  `opcda_modbus.log` пишется `HRESULT` в формате `0x%08lX`, показывается сообщение,
+  существующий конфиг/CSV не изменяется.
+  Открывается диалог со списком тегов и чекбоксами, фильтром по имени/Item ID/типу,
+  кнопками `Select all` / `Clear`; можно выбрать несколько тегов.
+- **Автомаппинг**: после выбора тегов показывается предпросмотр (адрес, тип, OPC Item,
+  описание) и список пропущенных тегов с причинами; применение (`Apply`) добавляет
+  строки в таблицу тегов, `Cancel` ничего не меняет. Адреса назначаются последовательно
+  first-fit в свободные диапазоны с учётом уже занятых адресов и границ 0–65535:
+  - `VT_BOOL` → `BOOL` (1 регистр);
+  - `VT_I2`/`VT_UI2` (а также `VT_I1`/`VT_UI1`) → `16-bit` (1 регистр);
+  - `VT_I4`/`VT_UI4`/`VT_INT`/`VT_UINT` → `32-bit` (2 регистра, младшее слово по
+    базовому адресу, старшее по `base+1`, low word first);
+  - `VT_R4` → `FLOAT` (2 регистра, тот же порядок слов);
+  - `VT_R8` (нужно 4 регистра), строки и 64-битные/date-типы пропускаются с
+    предупреждением; при отсутствии свободного диапазона тег также пропускается.
+  В лог пишется количество добавленных тегов, диапазон адресов и число пропущенных.
 - **Теги**: добавление (Address, Type, OPC Item, Max, Fault value, Fault mode, RO/Enabled),
   удаление выбранных, `Load CSV`, `Save config`.
 - **Служба**: `Install service`, `Start service`, `Stop service`, `Status`,
@@ -131,6 +154,11 @@ python tests/test_csv.py
 python tests/test_above_max.py
 python tests/test_frames.py
 python tests/test_config.py
+
+# юнит-тест автомаппинга (реальный C++ модуль src/tag_automap.cpp)
+i686-w64-mingw32-g++ -std=c++98 -O2 -Wall -Wextra -Iinclude \
+  src/tag_automap.cpp tests/test_automap.cpp -o tests/test_automap.exe -static
+./tests/test_automap.exe
 ```
 
 ## Установка и управление службой Windows
@@ -181,6 +209,21 @@ opcda_modbus.exe --config C:\path\to\config.ini --install-service
 1. Завершите процесс через диспетчер задач (End Process)
 2. Проверьте, что служба остановлена: `opcda_modbus.exe --status-service`
 3. При необходимости переустановите: `--uninstall-service` затем `--install-service`
+
+## Changelog
+
+### 0.4.0
+- Добавлена кнопка **Browse tags**: фоновый просмотр тегов выбранного OPC DA сервера
+  (`IOPCBrowseServerAddressSpace`, flat и иерархический namespace), мультивыбор
+  чекбоксами, фильтр по имени/Item ID/типу, `Select all` / `Clear`.
+- Типы тегов определяются через `IOPCItemMgt` (`AddItems`/`RemoveItems` неактивных
+  items) с запасным вариантом `IOPCItemProperties`; ошибки и `HRESULT` логируются.
+- Добавлен автомаппинг выбранных тегов в регистры Modbus RTU с предпросмотром:
+  учёт `VT_BOOL`/`VT_I2`/`VT_UI2`/`VT_I4`/`VT_UI4`/`VT_R4`, пропуск `VT_R8` и
+  неподдерживаемых типов с предупреждением, последовательные адреса first-fit без
+  коллизий и выхода за диапазон 0–65535, явный порядок слов low word first.
+- В лог пишутся количество добавленных тегов, диапазон адресов и пропущенные теги;
+  при ошибке просмотра существующий конфиг/CSV не изменяются.
 
 ## CI/CD
 
