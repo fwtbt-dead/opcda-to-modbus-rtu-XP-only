@@ -587,30 +587,8 @@ static void OnSaveConfig() {
     AppendLog("Config saved: " + g_cfgPath);
 }
 
-static bool IsRunningAsAdmin() {
-    BOOL isAdmin = FALSE;
-    HANDLE hToken = NULL;
-    if (OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &hToken)) {
-        SID_IDENTIFIER_AUTHORITY ntAuth = SECURITY_NT_AUTHORITY;
-        PSID adminGroup = NULL;
-        if (AllocateAndInitializeSid(&ntAuth, 2, SECURITY_BUILTIN_DOMAIN_RID,
-                DOMAIN_ALIAS_RID_ADMINS, 0, 0, 0, 0, 0, 0, &adminGroup)) {
-            CheckTokenMembership(hToken, adminGroup, &isAdmin);
-            FreeSid(adminGroup);
-        }
-        CloseHandle(hToken);
-    }
-    return isAdmin == TRUE;
-}
-
 static void OnInstallService() {
     AppendLog("Install service requested. Config: " + g_cfgPath);
-    if (!IsRunningAsAdmin()) {
-        AppendLog("Install service failed: not running as Administrator (ERROR_ACCESS_DENIED).");
-        MessageBoxA(g_hwnd, "Administrator rights required to install the service.",
-            "opcda-to-modbus-rtu-XP-only", MB_OK | MB_ICONERROR);
-        return;
-    }
     CollectConfigFromControls(g_cfg);
     std::string err = g_cfg.validate();
     if (!err.empty()) {
@@ -628,7 +606,14 @@ static void OnInstallService() {
     } else {
         DWORD e = GetLastError();
         AppendLog("Service installation failed. GetLastError=" + Itos((int)e));
-        MessageBoxA(g_hwnd, "Service installation failed. See log.", "opcda-to-modbus-rtu-XP-only", MB_OK | MB_ICONERROR);
+        if (e == ERROR_ACCESS_DENIED) {
+            MessageBoxA(g_hwnd, "Install service failed: not running as Administrator (ERROR_ACCESS_DENIED).",
+                "opcda-to-modbus-rtu-XP-only", MB_OK | MB_ICONERROR);
+        } else {
+            char msg[256];
+            sprintf(msg, "Install service failed. GetLastError=%lu.", e);
+            MessageBoxA(g_hwnd, msg, "opcda-to-modbus-rtu-XP-only", MB_OK | MB_ICONERROR);
+        }
     }
 }
 
@@ -639,8 +624,16 @@ static void OnStartService() {
         AppendLog("Service start command completed.");
         MessageBoxA(g_hwnd, "Service start command completed.", "opcda-to-modbus-rtu-XP-only", MB_OK | MB_ICONINFORMATION);
     } else {
-        AppendLog("Service start command failed. GetLastError=" + Itos((int)GetLastError()));
-        MessageBoxA(g_hwnd, "Service start command failed. See log.", "opcda-to-modbus-rtu-XP-only", MB_OK | MB_ICONERROR);
+        DWORD e = GetLastError();
+        AppendLog("Service start command failed. GetLastError=" + Itos((int)e));
+        if (e == ERROR_ACCESS_DENIED) {
+            MessageBoxA(g_hwnd, "Start service failed: not running as Administrator (ERROR_ACCESS_DENIED).",
+                "opcda-to-modbus-rtu-XP-only", MB_OK | MB_ICONERROR);
+        } else {
+            char msg[256];
+            sprintf(msg, "Start service failed. GetLastError=%lu.", e);
+            MessageBoxA(g_hwnd, msg, "opcda-to-modbus-rtu-XP-only", MB_OK | MB_ICONERROR);
+        }
     }
 }
 
@@ -651,26 +644,36 @@ static void OnStopService() {
         AppendLog("Service stop command completed.");
         MessageBoxA(g_hwnd, "Service stop command completed.", "opcda-to-modbus-rtu-XP-only", MB_OK | MB_ICONINFORMATION);
     } else {
-        AppendLog("Service stop command failed. GetLastError=" + Itos((int)GetLastError()));
-        MessageBoxA(g_hwnd, "Service stop command failed. See log.", "opcda-to-modbus-rtu-XP-only", MB_OK | MB_ICONERROR);
+        DWORD e = GetLastError();
+        AppendLog("Service stop command failed. GetLastError=" + Itos((int)e));
+        if (e == ERROR_ACCESS_DENIED) {
+            MessageBoxA(g_hwnd, "Stop service failed: not running as Administrator (ERROR_ACCESS_DENIED).",
+                "opcda-to-modbus-rtu-XP-only", MB_OK | MB_ICONERROR);
+        } else {
+            char msg[256];
+            sprintf(msg, "Stop service failed. GetLastError=%lu.", e);
+            MessageBoxA(g_hwnd, msg, "opcda-to-modbus-rtu-XP-only", MB_OK | MB_ICONERROR);
+        }
     }
 }
 
 static void OnUninstallService() {
     AppendLog("Uninstall service requested. Config: " + g_cfgPath);
-    if (!IsRunningAsAdmin()) {
-        AppendLog("Uninstall service failed: not running as Administrator.");
-        MessageBoxA(g_hwnd, "Administrator rights required to uninstall the service.",
-            "opcda-to-modbus-rtu-XP-only", MB_OK | MB_ICONERROR);
-        return;
-    }
     CollectConfigFromControls(g_cfg);
     if (UninstallService()) {
         AppendLog("Service uninstall command completed.");
         MessageBoxA(g_hwnd, "Service uninstall command completed.", "opcda-to-modbus-rtu-XP-only", MB_OK | MB_ICONINFORMATION);
     } else {
-        AppendLog("Service uninstall command failed. GetLastError=" + Itos((int)GetLastError()));
-        MessageBoxA(g_hwnd, "Service uninstall command failed. See log.", "opcda-to-modbus-rtu-XP-only", MB_OK | MB_ICONERROR);
+        DWORD e = GetLastError();
+        AppendLog("Service uninstall command failed. GetLastError=" + Itos((int)e));
+        if (e == ERROR_ACCESS_DENIED) {
+            MessageBoxA(g_hwnd, "Uninstall service failed: not running as Administrator (ERROR_ACCESS_DENIED).",
+                "opcda-to-modbus-rtu-XP-only", MB_OK | MB_ICONERROR);
+        } else {
+            char msg[256];
+            sprintf(msg, "Uninstall service failed. GetLastError=%lu.", e);
+            MessageBoxA(g_hwnd, msg, "opcda-to-modbus-rtu-XP-only", MB_OK | MB_ICONERROR);
+        }
     }
 }
 
