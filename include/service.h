@@ -7,7 +7,7 @@
 void ServiceMain(DWORD argc, LPTSTR* argv);
 void ServiceCtrlHandler(DWORD ctrl);
 
-bool InstallService(const std::string& configPath);
+bool InstallService(const std::string& configPath, bool notify = true);
 bool UninstallService();
 bool StartServiceCmd();
 bool StopServiceCmd();

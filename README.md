@@ -1,21 +1,25 @@
-# opcda-to-modbus-rtu-XP-only
+﻿# opcda-to-modbus-rtu-XP-only
 
 Мост OPC DA → Modbus RTU Slave для Windows XP SP3.
 
-Версия: 0.4.0.
+Версия: 0.5.0.
 
 Локальный OPC DA клиент (COM STA в отдельном потоке) читает теги с OPC-сервера
 и отдаёт их через Modbus RTU Slave на COM-порту. Поддерживает карту регистров
-в CSV с типами `BOOL`, `16-bit`, `32-bit`, `FLOAT`, флагами `readonly`,
+в CSV с типами `BOOL`, `16-bit`, `32-bit`, `FLOAT`, `64-bit`/`DOUBLE`, флагами `readonly`,
 `max_limit`, `fault_mode`, `fault_value`.
+
+Мост работает **только на чтение (read-only bridge)**: запись в Modbus-регистры
+**не реализована** — доступны опрос OPC DA, живой мониторинг, защита значений
+и мэппинг в регистры Modbus RTU.
 
 ## Архитектура и модули
 
 | Модуль | Файл | Назначение |
 |--------|------|------------|
 | `RegisterMap` | `src/register_map.cpp`, `include/register_map.h` | Карта регистров, валидация адресов/коллизий/типов, атомарный снапшот регистров, clamp `above_max` |
-| `CsvParser` | `src/csv_parser.cpp`, `include/csv_parser.h` | Импорт/экспорт карты в CSV (`;`-разделитель) |
-| `ModbusSlave` | `src/modbus_slave.cpp`, `include/modbus_slave.h` | Modbus RTU Slave на COM-порту: FC03/FC04 (чтение), FC06 (запись одного регистра), CRC-16, exception-ответы, счётчики CRC/таймаутов/аварий/записей |
+| `CsvParser` | `src/csv_parser.cpp`, `include/csv_parser.h` | РРјРїРѕСЂС‚/СЌРєСЃРїРѕСЂС‚ РєР°СЂС‚С‹ РІ CSV (`;`-СЂР°Р·РґРµР»РёС‚РµР»СЊ) |
+| `ModbusSlave` | `src/modbus_slave.cpp`, `include/modbus_slave.h` | Modbus RTU Slave на COM-порту: FC03/FC04 (чтение), CRC-16, exception-ответы, счётчики CRC/таймаутов/аварий; запись в Modbus-регистры не реализована (read-only bridge) |
 | `OpcClient` | `src/opc_client.cpp`, `include/opc_client.h` | Локальный OPC DA клиент: COM STA в отдельном потоке, ProgID, browse, подписка с контролем Quality, потокобезопасный буфер (`CRITICAL_SECTION`) |
 | `OpcBrowser` | `src/opc_browser.cpp`, `include/opc_browser.h` | Просмотр тегов OPC DA сервера через `IOPCBrowseServerAddressSpace` (flat/hierarchical), получение типов через `IOPCItemMgt`/`IOPCItemProperties`, аккуратное освобождение COM-ресурсов |
 | `TagAutomap` | `src/tag_automap.cpp`, `include/tag_automap.h` | Автомаппинг выбранных OPC-тегов в свободные регистры Modbus RTU (first-fit, без коллизий, с учётом типов и границ 0–65535) |
@@ -39,7 +43,7 @@
 ## Быстрый старт
 
 ### Скачать готовый бинарник
-1. Скачайте `opcda_modbus.exe` из [GitHub Releases](https://github.com/fwtbt-dead/opcda-to-modbus-rtu-XP-only/releases/tag/v0.4.0)
+1. Скачайте `opcda_modbus.exe` из [GitHub Releases](https://github.com/fwtbt-dead/opcda-to-modbus-rtu-XP-only/releases/tag/v0.5.0)
    или из артефакта CI (`opcda-modbus-xp`).
 2. Поместите в чистую папку. Бинарник **автономный** — не требует сторонних DLL.
 3. Запустите `opcda_modbus.exe`.
@@ -76,11 +80,21 @@
   - `VT_I4`/`VT_UI4`/`VT_INT`/`VT_UINT` → `32-bit` (2 регистра, младшее слово по
     базовому адресу, старшее по `base+1`, low word first);
   - `VT_R4` → `FLOAT` (2 регистра, тот же порядок слов);
-  - `VT_R8` (нужно 4 регистра), строки и 64-битные/date-типы пропускаются с
+  - `VT_R8` → `64-bit`/`DOUBLE` (4 регистра, low-word-first `w0..w3`, максимальный
+    стартовый адрес 65532); строки и неподдерживаемые типы пропускаются с
     предупреждением; при отсутствии свободного диапазона тег также пропускается.
   В лог пишется количество добавленных тегов, диапазон адресов и число пропущенных.
-- **Теги**: добавление (Address, Type, OPC Item, Max, Fault value, Fault mode, RO/Enabled),
-  удаление выбранных, `Load CSV`, `Save config`.
+- **Теги**: таблица показывает `Address`, `Type`, `Area` (`HR`/`IR`/`Coil`/`Discrete`,
+  по умолчанию `HR`), `Regs` (1 для `BOOL`/`16-bit`, 2 для `32-bit`/`FLOAT`), `RO`,
+  `Max`, `Fault mode`, `Fault value`, `OPC Item`, `Description`, `En`.
+  `Add tag` выбирает теги с OPC-сервера, `Edit tag` (или двойной клик) редактирует
+  Address/Type/Area и остальные поля с живой подсказкой диапазона `[addr..addr+span-1]`
+  и проверкой границ/пересечений через общий `tag_validate`; при ошибке причина
+  подсвечивается в диалоге и пишется в `opcda_modbus.log`, таблица не меняется.
+  Доступны удаление выбранных, `Load CSV`, `Export CSV` (с экранированием `;`/кавычек,
+  колонками `span`, `address_range`, `area`) и `Save config`.
+  **Запись в Modbus-регистры не реализована (read-only bridge)** — сохраняется
+  только режим опроса OPC, живого мониторинга и маппинга в регистры Modbus RTU.
 - **Служба**: `Install service`, `Start service`, `Stop service`, `Status`,
   `Uninstall service`. Результаты пишутся в лог; при необходимости показывается диалог.
 
@@ -119,13 +133,17 @@ poll_interval_ms=1000
 log_file=opcda_modbus.log
 
 [tag]
-value=0;BOOL;0;1;above_max;2;Channel1.Tag1;Digital input;1
+value=0;BOOL;0;1;above_max;2;Channel1.Tag1;Digital input;1;HR
 ```
 
-- `slave_id`: 1–247
+- `slave_id`: 1вЂ“247
 - `parity`: `N` (none), `E` (even), `O` (odd)
-- `type`: `BOOL`, `16-bit`, `32-bit`, `FLOAT`
-- `fault_mode`: `above_max` или `hold_last`
+- `type`: `BOOL`, `16-bit`, `32-bit`, `FLOAT`, `64-bit`, `DOUBLE`
+- `fault_mode`: `above_max`, `fault_value`, `zero`, `hold_last`
+- `area` (последнее поле строки `value=`): `HR`, `IR`, `Coil`, `Discrete`; если поле
+  отсутствует (конфиги 0.4.0), используется безопасное значение `HR`.
+  Область является отображаемым/хранимым атрибутом маппинга; запись в Modbus-регистры
+  не реализована (read-only bridge). Количество регистров (`Regs`) вычисляется по `type`.
 
 ## Локальная сборка
 
@@ -133,7 +151,7 @@ value=0;BOOL;0;1;above_max;2;Channel1.Tag1;Digital input;1
 mingw32-make
 ```
 
-Или через `build.bat`:
+РР»Рё С‡РµСЂРµР· `build.bat`:
 ```bat
 build.bat
 ```
@@ -157,8 +175,16 @@ python tests/test_config.py
 
 # юнит-тест автомаппинга (реальный C++ модуль src/tag_automap.cpp)
 i686-w64-mingw32-g++ -std=c++98 -O2 -Wall -Wextra -Iinclude \
-  src/tag_automap.cpp tests/test_automap.cpp -o tests/test_automap.exe -static
+  src/tag_automap.cpp src/tag_validate.cpp tests/test_automap.cpp \
+  -o tests/test_automap.exe -static
 ./tests/test_automap.exe
+
+# тесты валидации ручного маппинга, CSV и INI (включая старые файлы без area)
+i686-w64-mingw32-g++ -std=c++98 -O2 -Wall -Wextra -Iinclude \
+  src/tag_validate.cpp src/tag_csv.cpp src/config.cpp src/register_map.cpp \
+  tests/test_validation.cpp \
+  -o tests/test_validation.exe -static
+./tests/test_validation.exe
 ```
 
 ## Установка и управление службой Windows
@@ -172,7 +198,7 @@ opcda_modbus.exe --install-service
 ```bat
 opcda_modbus.exe --start-service
 ```
-Или через `services.msc` / `net start OpcdaModbusService`.
+РР»Рё С‡РµСЂРµР· `services.msc` / `net start OpcdaModbusService`.
 
 ### Остановка
 ```bat
@@ -211,6 +237,20 @@ opcda_modbus.exe --config C:\path\to\config.ini --install-service
 3. При необходимости переустановите: `--uninstall-service` затем `--install-service`
 
 ## Changelog
+
+### 0.5.0 (02.01.2027)
+- **Финальный релиз read-only моста OPC DA 2.0 → Modbus RTU для Windows XP SP3.** Запись в Modbus-регистры **не реализована** — только опрос OPC, живой мониторинг, защита значений и мэппинг.
+- **Типы и области:** `BOOL` (1 регистр), `16-bit` (1), `32-bit` (2), `FLOAT` (2), `64-bit`/`DOUBLE` (`VT_R8`, `span = 4`, low-word-first `w0..w3`, максимум старта 65532). Области `HR`, `IR`, `Coil`, `Discrete` независимы: границы, спаны и пересечения проверяются по области, поэтому `HR 0` и `Coil 0` не конфликтуют; ошибки пересечения содержат область, диапазон, строку и OPC Item.
+- **Полноценный COM-клиент OPC DA 2.0:** реальные интерфейсы `IOPCGroupStateMgt` (из `AddGroup`), `IOPCItemMgt` (`AddItems`) и `IOPCSyncIO` (`Read`) вместо ошибочной совмещённой vtable; устранён живой `HRESULT=0xC0000005` в `readOnce`/`AddItems`. Добавлены проверки указателей, группы и результирующих массивов, отклонение пустых/пробельных ProgID и Item ID, безопасное освобождение (`CoTaskMemFree` для `pBlob`/массивов/`OPCITEMSTATE`, `VariantClear`, `RemoveGroup` после освобождения интерфейсов), сбалансированный `CoInitScope` и COM-инициализация в STA-потоке опроса, троттлинг подробных ошибок чтения (не чаще раза в 30 с или при изменении сообщения).
+- **Живой мониторинг:** `setPollInterval` (по умолчанию 1000 мс), потокобезопасный `getTagStates()`, колонки `OPC Value`, `Quality / Status`, `Protection`, `Modbus Value` (эффективное значение после `Max` и `fault_mode`). BAD/UNCERTAIN/above-Max не проходят «как есть»; режимы `fault_value`/`above_max`, `zero`, `hold_last`; runtime-проверка `fault_value` (NaN/Inf/вне диапазона → безопасный 0); логирование только смены состояния защиты.
+- **Area Map:** диалог на основе `BuildTagRangeReport` со сводкой и деталями по областям, подсветкой пересечений/ошибок границ и переходом к строке главной таблицы (двойной клик / `Show in main table`).
+- **Древовидный `Browse tags`:** `SysTreeView32` с ленивой загрузкой ветвей по `TVN_ITEMEXPANDING` (`BrowseOpcBranch`), листьями через `GetItemID()`, корзиной с сохранением отметок при фильтрации, `Flat list` fallback и сбросом кеша при смене ProgID.
+- **Единая адаптивная компоновка GUI:** геометрия в `include/ui_layout.h` и `LayoutMainWindow(HWND, w, h)` из `WM_SIZE` (`SIZE_MINIMIZED` пропускается, `SIZE_MAXIMIZED`/`SIZE_RESTORED` — общий путь), `WS_CLIPCHILDREN`, единый пакет `BeginDeferWindowPos`/`DeferWindowPos`/`EndDeferWindowPos`, метрики от текущего `HFONT` без пересоздания шрифта. Фиксированная верхняя панель (растягивается только OPC combo), `ListView` забирает всю лишнюю высоту (читаемые колонки и горизонтальный скролл), компактные кнопки таблицы слева с фиксированными gap/высотой, нижние блоки службы/лога/счётчика привязаны к низу; `WM_GETMINMAXINFO` и стартовое размещение учитывают `SPI_GETWORKAREA` и минимальные размеры.
+- **Служба:** `InstallService(..., notify)` убирает дублирование `Service installed successfully.` — GUI логирует и показывает сообщение ровно один раз; CLI-команды сохраняют диагностику.
+- **Тесты и проверки:** `test_automap`, `test_validation` (области, 64-bit, CSV/INI, офлайн-геометрия), `test_bad_above_max`, `test_live_state` (защита, poll interval, пустые/невалидные входы, безопасный `readOnce`, троттлинг, отсутствие `0xC0000005` в логе), `test_csv.py`, `test_above_max.py`, `test_frames.py`, `test_config.py` — все проходят. `opcda_modbus.exe` собран MinGW-w64 i686 (C++98, static), PE subsystem `5.00`; `check_xp_compat.py` и `check_imports.py` проходят (только legacy Win32 DLL).
+- **Живая проверка на Windows XP SP3:** сборка rc5 успешно проверена вживую с `Matrikon.OPC.Simulation.1`: опрос через `IOPCItemMgt`/`IOPCSyncIO` без `0xC0000005`, 9 тегов включая 64-bit `Real8`, `Browse tags` + `Area Map`, адаптивный GUI, экспорт `tags.csv`, одиночное сообщение `Service installed successfully.`, служба `RUNNING`, корректный `Monitoring stopped.`.
+- **Примечание о сборочном хосте:** `Matrikon.OPC.Simulation.1` на сборочном хосте не зарегистрирован (`CLSIDFromProgID` → `0x800401F3`), поэтому живой smoke там недоступен; офлайн-тесты и OPC/Modbus-пути проходят.
+- **История этапов 0.5.0:** (1) базовый OPC-опрос и защита BAD/UNCERTAIN/above-Max; (2) 64-bit `VT_R8`/`span 4`, независимые области, auto-map preview; (3) `setPollInterval`, live-колонки, `Area Map`, дерево `Browse tags`; (4) исправления area-aware `RegisterMap`, `TVINSERTSTRUCT`/`lParam`/`GetItemID`, немедленное добавление строки и сохранение строк при `RestartMonitoringIfActive`; (5) реальные OPC DA 2.0 интерфейсы и устранение `0xC0000005`, адаптивный GUI, тесты и живая валидация на XP SP3.
 
 ### 0.4.0
 - Добавлена кнопка **Browse tags**: фоновый просмотр тегов выбранного OPC DA сервера

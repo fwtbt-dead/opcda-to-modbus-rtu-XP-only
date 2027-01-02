@@ -1,9 +1,11 @@
 #include "tag_automap.h"
+#include "tag_validate.h"
 #include <windows.h>
 #include <stdio.h>
 
 int MappingTypeSpan(const std::string& type) {
     if (type == "32-bit" || type == "FLOAT") return 2;
+    if (type == "64-bit" || type == "DOUBLE") return 4;
     return 1;
 }
 
@@ -74,8 +76,9 @@ bool VartypeToMapping(unsigned short vt, std::string& type, int& span,
             span = 2;
             return true;
         case VT_R8:
-            reason = "VT_R8 needs 4 registers and is skipped (project register map supports 1-2 registers per tag)";
-            return false;
+            type = "64-bit";
+            span = 4;
+            return true;
         case VT_EMPTY:
             reason = "OPC datatype is unknown (VT_EMPTY)";
             return false;
@@ -97,8 +100,8 @@ bool VartypeToMapping(unsigned short vt, std::string& type, int& span,
     }
 }
 
-static int FindFreeRange(const std::vector<unsigned char>& occupied,
-                         int start, int span) {
+static int FindFreeRangeIn(const unsigned char* occupied,
+                           int start, int span) {
     if (start < 0) start = 0;
     int limit = 65536 - span;
     if (limit < 0) return -1;
@@ -107,8 +110,6 @@ static int FindFreeRange(const std::vector<unsigned char>& occupied,
         bool ok = true;
         for (int j = 0; j < span; ++j) {
             if (occupied[a + j]) {
-                // No range starting at a..a+j can be free because it would
-                // include this occupied register.
                 a += j;
                 ok = false;
                 break;
@@ -120,6 +121,14 @@ static int FindFreeRange(const std::vector<unsigned char>& occupied,
     return -1;
 }
 
+static int AreaIndex(const std::string& area) {
+    std::string a = NormalizeTagArea(area);
+    if (a == "IR") return 1;
+    if (a == "Coil") return 2;
+    if (a == "Discrete") return 3;
+    return 0; // HR
+}
+
 static bool SameItemId(const std::string& a, const std::string& b) {
     return a == b;
 }
@@ -129,25 +138,34 @@ static std::string TagLabel(const AutoMapTag& t) {
     return t.itemId;
 }
 
-bool BuildAutoMap(const std::vector<TagMapping>& existing,
+bool BuildAutoMapArea(const std::vector<TagMapping>& existing,
                   const std::vector<AutoMapTag>& selected,
+                  const char* boolArea,
                   AutoMapResult& out,
                   std::string& err) {
     err.clear();
     out = AutoMapResult();
+    std::string boolAreaNorm = NormalizeTagArea(boolArea ? boolArea : "HR");
+    if (boolAreaNorm.empty()) boolAreaNorm = "HR";
 
-    std::vector<unsigned char> occupied(65536, 0);
+    unsigned char occ[4][65536];
+    int cur[4];
+    for (int a = 0; a < 4; ++a) {
+        for (int j = 0; j < 65536; ++j) occ[a][j] = 0;
+        cur[a] = 0;
+    }
     for (size_t i = 0; i < existing.size(); ++i) {
         int span = MappingTypeSpan(existing[i].type);
         int addr = existing[i].address;
         if (addr < 0) continue;
+        int ai = AreaIndex(existing[i].area);
         for (int j = 0; j < span; ++j) {
-            if (addr + j < 65536) occupied[addr + j] = 1;
+            if (addr + j < 65536) occ[ai][addr + j] = 1;
         }
     }
 
-    int cursor = 0;
     bool needsWordOrderNote = false;
+    bool needsWordOrderNote4 = false;
 
     for (size_t i = 0; i < selected.size(); ++i) {
         const AutoMapTag& tag = selected[i];
@@ -188,24 +206,28 @@ bool BuildAutoMap(const std::vector<TagMapping>& existing,
             continue;
         }
 
-        int addr = FindFreeRange(occupied, cursor, span);
-        if (addr < 0) addr = FindFreeRange(occupied, 0, span);
+        // BOOL tags follow the selected preview area; other types go to HR.
+        std::string targetArea = (mapType == "BOOL") ? boolAreaNorm : "HR";
+        int ai = AreaIndex(targetArea);
+        int addr = FindFreeRangeIn(occ[ai], cur[ai], span);
+        if (addr < 0) addr = FindFreeRangeIn(occ[ai], 0, span);
         if (addr < 0) {
             out.skipped++;
             char buf[128];
-            sprintf(buf, "Tag '%s' skipped: no free register range for %d register(s)",
-                    TagLabel(tag).c_str(), span);
+            sprintf(buf, "Tag '%s' skipped: no free register range for %d register(s) in area %s",
+                    TagLabel(tag).c_str(), span, targetArea.c_str());
             out.warnings.push_back(buf);
             continue;
         }
 
-        for (int j = 0; j < span; ++j) occupied[addr + j] = 1;
-        cursor = addr + span;
-        if (cursor >= 65536) cursor = 0;
+        for (int j = 0; j < span; ++j) occ[ai][addr + j] = 1;
+        cur[ai] = addr + span;
+        if (cur[ai] >= 65536) cur[ai] = 0;
 
         TagMapping m;
         m.address = addr;
         m.type = mapType;
+        m.area = (mapType == "BOOL") ? boolAreaNorm : "HR";
         m.readonly = false;
         if (mapType == "BOOL") {
             m.max_limit = "1";
@@ -213,6 +235,8 @@ bool BuildAutoMap(const std::vector<TagMapping>& existing,
             m.max_limit = "65535";
         } else if (mapType == "32-bit") {
             m.max_limit = "4294967295";
+        } else if (mapType == "64-bit") {
+            m.max_limit = "1.7976931348623157e+308";
         } else {
             m.max_limit = "3.402823e+38";
         }
@@ -224,11 +248,24 @@ bool BuildAutoMap(const std::vector<TagMapping>& existing,
         out.additions.push_back(m);
 
         if (span == 2) needsWordOrderNote = true;
+        if (span == 4) needsWordOrderNote4 = true;
     }
 
     if (needsWordOrderNote) {
         out.notes.push_back(
             "32-bit/FLOAT: low 16-bit word at base address, high 16-bit word at base+1 (low word first)");
     }
+    if (needsWordOrderNote4) {
+        out.notes.push_back(
+            "64-bit/DOUBLE: words w0..w3 low word first (w0=base low, w1=base+1, w2=base+2, w3=base+3)");
+    }
     return true;
+}
+
+// BOOL tags go to HR (default behaviour, kept for backward compatibility/tests).
+bool BuildAutoMap(const std::vector<TagMapping>& existing,
+                  const std::vector<AutoMapTag>& selected,
+                  AutoMapResult& out,
+                  std::string& err) {
+    return BuildAutoMapArea(existing, selected, "HR", out, err);
 }

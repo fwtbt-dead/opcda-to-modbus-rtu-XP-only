@@ -6,3 +6,4 @@ address;type;readonly;max_limit;fault_mode;fault_value;opc_item;description
 5;32-bit;0;100000;above_max;100001;Channel1.Tag5;Second 32-bit register pair
 7;FLOAT;0;100.0;above_max;101.0;Channel1.Tag6;Temperature float
 9;FLOAT;1;200.0;hold_last;0;Channel1.Tag7;Read-only float
+11;64-bit;0;1000.0;above_max;1001.0;Channel1.Tag8;Temperature 64-bit (w0..w3 low word first)

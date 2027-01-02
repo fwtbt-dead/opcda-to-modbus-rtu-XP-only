@@ -1,8 +1,13 @@
 #include "tag_automap.h"
+#include "tag_validate.h"
 #include <windows.h>
 #include <stdio.h>
 #include <string>
 #include <vector>
+
+static bool Contains(const std::string& haystack, const char* needle) {
+    return haystack.find(needle) != std::string::npos;
+}
 
 static int g_failures = 0;
 
@@ -63,18 +68,22 @@ static void TestBasicTypesAndWordOrder() {
     std::string err;
     CHECK(BuildAutoMap(existing, selected, r, err));
     CHECK(err.empty());
-    CHECK(r.additions.size() == 4);
-    CHECK(r.skipped == 2);
-    CHECK(r.warnings.size() == 2);
-    CHECK(HasWarning(r, "VT_R8"));
+    CHECK(r.additions.size() == 5);
+    CHECK(r.skipped == 1);
+    CHECK(r.warnings.size() == 1);
     CHECK(HasWarning(r, "string"));
     CHECK(HasNote(r, "low word first"));
+    CHECK(HasNote(r, "w0..w3"));
 
     CHECK(r.additions[0].address == 0 && r.additions[0].type == "BOOL");
     CHECK(r.additions[1].address == 1 && r.additions[1].type == "16-bit");
     CHECK(r.additions[2].address == 2 && r.additions[2].type == "32-bit");
     CHECK(r.additions[3].address == 4 && r.additions[3].type == "FLOAT");
+    // VT_R8 maps to 64-bit with span 4 (6..9), not skipped.
+    CHECK(r.additions[4].address == 6 && r.additions[4].type == "64-bit");
+    CHECK(r.additions[4].opc_item == "T.R8");
     CHECK(r.additions[0].opc_item == "T.Bool");
+    CHECK(r.additions[0].area == "HR");
     CHECK(r.additions[0].fault_mode == "hold_last");
     CHECK(r.additions[0].enabled);
     CHECK(r.additions[2].description == "I4Tag");
@@ -82,6 +91,8 @@ static void TestBasicTypesAndWordOrder() {
     CHECK(MappingTypeSpan("FLOAT") == 2);
     CHECK(MappingTypeSpan("16-bit") == 1);
     CHECK(MappingTypeSpan("BOOL") == 1);
+    CHECK(MappingTypeSpan("64-bit") == 4);
+    CHECK(MappingTypeSpan("DOUBLE") == 4);
 }
 
 static void TestUnsignedAndSmallTypes() {
@@ -189,10 +200,13 @@ static void TestSkippedOnly() {
     AutoMapResult r;
     std::string err;
     CHECK(BuildAutoMap(existing, selected, r, err));
-    CHECK(r.additions.empty());
-    CHECK(r.skipped == 2);
-    CHECK(r.warnings.size() == 2);
-    CHECK(r.notes.empty());
+    // VT_R8 now maps (64-bit, span 4 at 0); the empty item is skipped.
+    CHECK(r.additions.size() == 1);
+    CHECK(r.additions[0].type == "64-bit");
+    CHECK(r.additions[0].address == 0);
+    CHECK(r.skipped == 1);
+    CHECK(r.warnings.size() == 1);
+    CHECK(HasNote(r, "w0..w3"));
 }
 
 static void TestVartypeHelpers() {
@@ -200,10 +214,89 @@ static void TestVartypeHelpers() {
     int span = 0;
     CHECK(VartypeToMapping(VT_BOOL, type, span, reason) && type == "BOOL" && span == 1);
     CHECK(VartypeToMapping(VT_R4, type, span, reason) && type == "FLOAT" && span == 2);
-    CHECK(!VartypeToMapping(VT_R8, type, span, reason));
-    CHECK(reason.find("VT_R8") != std::string::npos);
+    CHECK(VartypeToMapping(VT_R8, type, span, reason) && type == "64-bit" && span == 4);
     CHECK(VartypeName(VT_I4) == "VT_I4");
     CHECK(VartypeName(VT_R8) == "VT_R8");
+}
+
+static void TestR8BoundsAndBoolArea() {
+    // 64-bit bounds: 65532 start valid (65532..65535), 65533 invalid.
+    TagMapping top;
+    top.address = 65532; top.type = "64-bit"; top.readonly = false;
+    top.max_limit = "1"; top.fault_mode = "hold_last"; top.fault_value = "0";
+    top.opc_item = "Top64"; top.description = ""; top.enabled = true; top.area = "HR";
+    std::string err;
+    CHECK(ValidateTagMappingEdit(std::vector<TagMapping>(), -1, top, err));
+    TagMapping badTop = top;
+    badTop.address = 65533;
+    CHECK(!ValidateTagMappingEdit(std::vector<TagMapping>(), -1, badTop, err));
+    CHECK(Contains(err, "exceeds 65535") || Contains(err, "maximum start address is 65532"));
+
+    // Automap places a 64-bit tag at 65532 when exactly four registers remain.
+    {
+        std::vector<TagMapping> existing;
+        for (int a = 0; a <= 65531; ++a)
+            existing.push_back(MakeExisting(a, "16-bit", "fill"));
+        std::vector<AutoMapTag> selected;
+        selected.push_back(MakeTag("Last64", "Last64", VT_R8));
+        AutoMapResult r;
+        CHECK(BuildAutoMap(existing, selected, r, err));
+        CHECK(r.additions.size() == 1);
+        CHECK(r.additions[0].type == "64-bit");
+        CHECK(r.additions[0].address == 65532);
+    }
+    // ...but not when only three registers remain.
+    {
+        std::vector<TagMapping> existing;
+        for (int a = 0; a <= 65532; ++a)
+            existing.push_back(MakeExisting(a, "16-bit", "fill"));
+        std::vector<AutoMapTag> selected;
+        selected.push_back(MakeTag("No64", "No64", VT_R8));
+        AutoMapResult r;
+        CHECK(BuildAutoMap(existing, selected, r, err));
+        CHECK(r.additions.empty());
+        CHECK(r.skipped == 1);
+    }
+
+    // BOOL area selection: Coil vs HR, and Holding 0 / Coil 0 do not collide.
+    {
+        std::vector<TagMapping> existing;
+        existing.push_back(MakeExisting(0, "16-bit", "HR.Zero"));
+        std::vector<AutoMapTag> selected;
+        selected.push_back(MakeTag("Coil.Zero", "CoilZero", VT_BOOL));
+        AutoMapResult r;
+        CHECK(BuildAutoMapArea(existing, selected, "Coil", r, err));
+        CHECK(r.additions.size() == 1);
+        CHECK(r.additions[0].area == "Coil");
+        CHECK(r.additions[0].address == 0); // Coil 0 is free even though HR 0 is used
+        CHECK(r.additions[0].opc_item == "Coil.Zero");
+
+        AutoMapResult r2;
+        CHECK(BuildAutoMapArea(existing, selected, "HR", r2, err));
+        CHECK(r2.additions.size() == 1);
+        CHECK(r2.additions[0].area == "HR");
+        CHECK(r2.additions[0].address == 1); // HR 0 occupied
+    }
+
+    // Validation: same address different area is allowed; same area overlapping is not.
+    {
+        std::vector<TagMapping> rows;
+        rows.push_back(MakeExisting(0, "16-bit", "HR.Zero"));
+        TagMapping coil = rows[0];
+        coil.opc_item = "Coil.Zero";
+        coil.area = "Coil";
+        CHECK(ValidateTagMappingEdit(rows, -1, coil, err)); // Holding 0 vs Coil 0 OK
+        // Build a same-area Coil overlap instead:
+        std::vector<TagMapping> coilRows;
+        coilRows.push_back(MakeExisting(0, "16-bit", "Coil.A"));
+        coilRows[0].area = "Coil";
+        TagMapping coilB = coilRows[0];
+        coilB.opc_item = "Coil.B";
+        coilB.address = 0; // overlaps Coil.A 0 within Coil
+        coilB.area = "Coil";
+        CHECK(!ValidateTagMappingEdit(coilRows, -1, coilB, err));
+        CHECK(Contains(err, "overlaps row"));
+    }
 }
 
 int main() {
@@ -215,6 +308,7 @@ int main() {
     TestEdgeSpanDoesNotOverflow();
     TestSkippedOnly();
     TestVartypeHelpers();
+    TestR8BoundsAndBoolArea();
 
     if (g_failures != 0) {
         fprintf(stderr, "Automap tests FAILED: %d\n", g_failures);

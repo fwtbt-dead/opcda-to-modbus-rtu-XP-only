@@ -7,6 +7,7 @@
 struct TagMapping {
     int address;
     std::string type;       // BOOL, 16-bit, 32-bit, FLOAT
+    std::string area;       // HR (default), IR, Coil, Discrete
     bool readonly;
     std::string max_limit;
     std::string fault_mode; // above_max, hold_last
@@ -14,6 +15,9 @@ struct TagMapping {
     std::string opc_item;
     std::string description;
     bool enabled;
+
+    TagMapping()
+        : address(0), area("HR"), readonly(false), enabled(true) {}
 };
 
 struct AppConfig {

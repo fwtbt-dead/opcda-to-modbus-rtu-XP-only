@@ -203,10 +203,10 @@ void ServiceMain(DWORD argc, LPTSTR* argv) {
     LogLine("Service: stopped");
 }
 
-bool InstallService(const std::string& configPath) {
+bool InstallService(const std::string& configPath, bool notify) {
     SC_HANDLE scm = OpenSCManagerA(NULL, NULL, SC_MANAGER_CREATE_SERVICE);
     if (!scm) {
-        Report("OpenSCManager failed: " + WinErrorText(GetLastError()), true);
+        if (notify) Report("OpenSCManager failed: " + WinErrorText(GetLastError()), true);
         return false;
     }
 
@@ -217,7 +217,7 @@ bool InstallService(const std::string& configPath) {
     if (existing) {
         CloseServiceHandle(existing);
         CloseServiceHandle(scm);
-        Report("Service is already installed.", false);
+        if (notify) Report("Service is already installed.", false);
         return true;
     }
 
@@ -229,14 +229,15 @@ bool InstallService(const std::string& configPath) {
 
     if (!svc) {
         DWORD err = GetLastError();
-        Report("CreateService failed: " + WinErrorText(err), true);
+        SetLastError(err);
+        if (notify) Report("CreateService failed: " + WinErrorText(err), true);
         CloseServiceHandle(scm);
         return false;
     }
 
     CloseServiceHandle(svc);
     CloseServiceHandle(scm);
-    Report("Service installed successfully.", false);
+    if (notify) Report("Service installed successfully.", false);
     return true;
 }
 

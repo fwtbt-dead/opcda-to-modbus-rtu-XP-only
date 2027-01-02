@@ -1,8 +1,10 @@
 #include "config.h"
+#include "tag_validate.h"
 #include <windows.h>
 #include <fstream>
 #include <sstream>
 #include <cstdio>
+#include <cstdlib>
 
 AppConfig::AppConfig()
     : baud_rate(9600), data_bits(8), stop_bits(1), parity('N'),
@@ -15,6 +17,27 @@ static std::string trim(const std::string& s) {
     return s.substr(a, b - a + 1);
 }
 
+static bool ParseIntStrict(const std::string& s, int& out) {
+    std::string v = trim(s);
+    if (v.empty()) return false;
+    char* end = NULL;
+    long n = strtol(v.c_str(), &end, 10);
+    if (end == v.c_str() || !end || *end != '\0') return false;
+    if (n < -2147483647L || n > 2147483647L) return false;
+    out = (int)n;
+    return true;
+}
+
+static bool ParseDoubleStrict(const std::string& s, double& out) {
+    std::string v = trim(s);
+    if (v.empty()) return false;
+    char* end = NULL;
+    out = strtod(v.c_str(), &end);
+    if (end == v.c_str() || !end || *end != '\0') return false;
+    if (out != out) return false;
+    return true;
+}
+
 bool AppConfig::load(const std::string& path) {
     std::ifstream f(path.c_str());
     if (!f.is_open()) return false;
@@ -22,7 +45,17 @@ bool AppConfig::load(const std::string& path) {
     tags.clear();
     std::string line;
     std::string section;
+    bool firstLine = true;
     while (std::getline(f, line)) {
+        if (firstLine) {
+            firstLine = false;
+            if (line.size() >= 3 &&
+                (unsigned char)line[0] == 0xEF &&
+                (unsigned char)line[1] == 0xBB &&
+                (unsigned char)line[2] == 0xBF) {
+                line.erase(0, 3);
+            }
+        }
         line = trim(line);
         if (line.empty() || line[0] == '#' || line[0] == ';') continue;
         if (line[0] == '[' && line[line.size()-1] == ']') {
@@ -46,13 +79,8 @@ bool AppConfig::load(const std::string& path) {
             else if (key == "log_file") log_file = val;
         } else if (section == "tag") {
             TagMapping t;
-            // parse key=value pairs separated by ;
-            std::istringstream ss(val);
-            std::string part;
             // format: address;type;readonly;max_limit;fault_mode;fault_value;opc_item;description;enabled
             std::vector<std::string> parts;
-            std::string cur;
-            // simple split by ;
             size_t pos = 0;
             while (true) {
                 size_t semi = val.find(';', pos);
@@ -63,18 +91,53 @@ bool AppConfig::load(const std::string& path) {
                 parts.push_back(val.substr(pos, semi - pos));
                 pos = semi + 1;
             }
-            if (parts.size() >= 8) {
-                t.address = atoi(parts[0].c_str());
-                t.type = parts[1];
-                t.readonly = (parts[2] == "1");
-                t.max_limit = parts[3];
-                t.fault_mode = parts[4];
-                t.fault_value = parts[5];
-                t.opc_item = parts[6];
-                t.description = parts[7];
-                t.enabled = (parts.size() < 9 || parts[8] != "0");
-                tags.push_back(t);
+            if (parts.size() < 8) continue;
+
+            // Strictly validate each row before accepting it. Rows corrupted by
+            // older builds (empty type, address 0 with garbage max/fault values,
+            // out-of-range spans) are ignored instead of polluting the table.
+            std::string addrText = trim(parts[0]);
+            int address = 0;
+            if (!ParseIntStrict(addrText, address)) continue;
+            if (address < 0 || address > 65535) continue;
+
+            std::string type = trim(parts[1]);
+            int span = 0;
+            if (!IsKnownMappingType(type, span)) continue;
+            if (address + span - 1 > 65535) continue;
+
+            std::string faultMode = trim(parts[4]);
+            if (faultMode != "above_max" && faultMode != "fault_value" &&
+                faultMode != "zero" && faultMode != "hold_last") continue;
+
+            std::string maxText = trim(parts[3]);
+            std::string faultText = trim(parts[5]);
+            double dv = 0.0;
+            if (!ParseDoubleStrict(maxText, dv)) continue;
+            if (!ParseDoubleStrict(faultText, dv)) continue;
+
+            // Area was appended after enabled in later builds. Configs from
+            // 0.4.0 (8 or 9 fields) get the safe default HR.
+            std::string area = "HR";
+            if (parts.size() >= 10) {
+                std::string rawArea = trim(parts[9]);
+                if (!rawArea.empty()) {
+                    area = NormalizeTagArea(rawArea);
+                    if (area.empty()) continue; // unknown/corrupted area
+                }
             }
+
+            t.address = address;
+            t.type = type;
+            t.area = area;
+            t.readonly = (trim(parts[2]) == "1");
+            t.max_limit = maxText;
+            t.fault_mode = faultMode;
+            t.fault_value = faultText;
+            t.opc_item = parts[6];
+            t.description = parts[7];
+            t.enabled = (parts.size() < 9 || trim(parts[8]) != "0");
+            tags.push_back(t);
         }
     }
     return true;
@@ -100,7 +163,8 @@ bool AppConfig::save(const std::string& path) const {
            << (tags[i].readonly ? "1" : "0") << ";" << tags[i].max_limit << ";"
            << tags[i].fault_mode << ";" << tags[i].fault_value << ";"
            << tags[i].opc_item << ";" << tags[i].description << ";"
-           << (tags[i].enabled ? "1" : "0") << "\n";
+           << (tags[i].enabled ? "1" : "0") << ";"
+           << EffectiveTagArea(tags[i].area) << "\n";
         f << "\n";
     }
     return true;
@@ -111,6 +175,10 @@ std::string AppConfig::validate() const {
     if (com_port.empty()) return "COM port is empty";
     if (slave_id < 1 || slave_id > 247) return "Slave ID must be 1-247";
     if (baud_rate <= 0) return "Invalid baud rate";
+    std::string tagErr;
+    if (!ValidateTagMappings(tags, tagErr)) {
+        return "Invalid tag mapping: " + tagErr;
+    }
     return "";
 }
 

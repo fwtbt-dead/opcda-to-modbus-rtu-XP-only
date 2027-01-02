@@ -36,13 +36,28 @@ bool BuildAutoMap(const std::vector<TagMapping>& existing,
 // Human-readable OPC VARTYPE name (VT_BOOL, VT_I2, ...).
 std::string VartypeName(unsigned short vt);
 
-// Map an OPC VARTYPE to a project register type. Returns false for types
-// that cannot be represented by the project's Modbus register model
-// (for example VT_R8, which would need four registers) and fills reason.
+// Map an OPC VARTYPE to a project register type. VT_R8 (REAL8/DOUBLE) maps to
+// "64-bit" (span 4). Returns false for types that cannot be represented by the
+// project's Modbus register model (for example strings) and fills reason.
 bool VartypeToMapping(unsigned short vt, std::string& type, int& span,
                       std::string& reason);
 
-// Number of 16-bit Modbus registers occupied by a mapping type string.
+// Number of 16-bit Modbus registers occupied by a mapping type string
+// (BOOL/16-bit = 1, 32-bit/FLOAT = 2, 64-bit/DOUBLE = 4).
 int MappingTypeSpan(const std::string& type);
+
+// Build a mapping placing BOOL tags into the given area ("HR"/"Coil"/...).
+// boolArea is normalized; empty/NULL means "HR".
+bool BuildAutoMapArea(const std::vector<TagMapping>& existing,
+                     const std::vector<AutoMapTag>& selected,
+                     const char* boolArea,
+                     AutoMapResult& out,
+                     std::string& err);
+
+// Convenience wrapper: BOOL tags go to HR.
+bool BuildAutoMap(const std::vector<TagMapping>& existing,
+                  const std::vector<AutoMapTag>& selected,
+                  AutoMapResult& out,
+                  std::string& err);
 
 #endif // TAG_AUTOMAP_H

@@ -67,6 +67,8 @@ jobs:
           python tests/test_config.py
           i686-w64-mingw32-g++ -std=c++98 -O2 -Wall -Wextra -Iinclude src/tag_automap.cpp tests/test_automap.cpp -o tests/test_automap.exe -static
           ./tests/test_automap.exe
+          i686-w64-mingw32-g++ -std=c++98 -O2 -Wall -Wextra -Iinclude src/tag_validate.cpp src/tag_csv.cpp src/config.cpp tests/test_validation.cpp -o tests/test_validation.exe -static
+          ./tests/test_validation.exe
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
